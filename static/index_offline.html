@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>起飞策略选股复盘（离线演示）</title>
+<link rel="stylesheet" href="assets/style.css">
+<style>
+  .helpbar{display:flex;gap:14px;flex-wrap:wrap;align-items:center;
+    padding:6px 16px;background:#12233a;border-bottom:1px solid #23334a;
+    color:#9fb6d4;font-size:12px}
+  .helpbar b{color:#e8eef7}
+  .helpbar .k{background:#1b3a6b;border:1px solid #3d7eff;border-radius:4px;
+    padding:1px 5px;color:#cfe0ff}
+  .updbar{display:none}   /* 离线包没有后端, 隐藏更新按钮 */
+</style>
+
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">起飞策略复盘 <span class="sub">离线演示版 · 2020 → 今天</span></div>
+  <nav id="strategyTabs" class="tabs"></nav>
+  <div id="strategyDesc" class="desc"></div>
+</header>
+
+<div class="helpbar">
+  <span>用法：</span>
+  <span><span class="k">①</span> 点上方的两个<b>策略</b>切换</span>
+  <span><span class="k">②</span> 左侧选<b>月份</b>（或点 近1月/近3月/近12月）</span>
+  <span><span class="k">③</span> 中间每张卡片是<b>一个交易日</b>，点股票看<b>日K图</b></span>
+  <span><span class="k">④</span> K线打开时<b>信号日自动居中</b>（黄色虚线）</span>
+</div>
+
+<div class="layout">
+  <aside class="sidebar">
+    <div class="side-quick">
+      <button class="quick" data-recent="1">近1月</button>
+      <button class="quick" data-recent="3">近3月</button>
+      <button class="quick" data-recent="12">近12月</button>
+    </div>
+    <div class="side-title">月份（有信号）</div>
+    <div id="monthList" class="month-list"></div>
+  </aside>
+
+  <main class="main">
+    <section id="strategyPanel" class="sp"></section>
+    <div id="tierBar" class="tierbar"></div>
+    <div id="statBar" class="statbar"></div>
+    <div id="gridArea" class="grid-area">
+      <div class="empty">加载中…</div>
+    </div>
+  </main>
+</div>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-box">
+    <div class="modal-head">
+      <div id="modalTitle" class="modal-title">—</div>
+      <div class="modal-actions">
+        <button class="mini win" data-win="60">60根</button>
+        <button class="mini win" data-win="120">120根</button>
+        <button class="mini win" data-win="250">250根</button>
+        <button id="btnPrev" class="mini" title="上一只">◀</button>
+        <button id="btnNext" class="mini" title="下一只">▶</button>
+        <button id="btnClose" class="mini" title="关闭">✕</button>
+      </div>
+    </div>
+    <div id="sigInfo" class="sig-info"></div>
+    <div id="chart" class="chart"></div>
+    <div class="chart-tip">滚轮缩放 / 拖动平移 · 红涨绿跌 · 副图成交量 · 均线 MA5/10/20/60 · ← → 切换股票 · Esc 关闭</div>
+  </div>
+</div>
+
+<script src="data/demo.js"></script>
+<script src="assets/api_offline.js"></script>
+<script src="assets/echarts.min.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

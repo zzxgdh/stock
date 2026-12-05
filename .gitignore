@@ -1,0 +1,27 @@
+# ---- 数据（不进 Git，用 scripts/bootstrap.py 或 scripts/update.py 生成）----
+data/
+!data/.gitkeep
+
+# ---- 运行产物 ----
+*.log
+*.xlsx
+*.parquet
+*.csv
+# 但保留代码里的映射模板（如需要可自行放这里）
+!core/fetchers/*.py
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+env/
+venv/
+
+# ---- 编辑器 / 系统 ----
+.idea/
+.vscode/
+.DS_Store
+
+# ---- 调试脚本 ----
+_patch.py

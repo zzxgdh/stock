@@ -1,0 +1,140 @@
+# 起飞策略选股复盘 · serve
+
+自包含的「A股起飞策略」选股系统：数据抓取 → 特征/候选池 → 三大策略信号 → 网页复盘。
+
+**代码进 Git，数据不进 Git**（数据由脚本下载到 `data/`，已被 `.gitignore` 忽略）。
+
+---
+
+## 1. 快速开始
+
+```bash
+git clone <你的仓库> && cd serve
+pip install -r requirements.txt
+
+python3 scripts/bootstrap.py --limit 200   # 先小样本跑通（几分钟）
+# 或全量（3062 只，约 1~3 小时，取决于网络）
+python3 scripts/bootstrap.py
+
+bash run.sh                                # 打开 http://<IP>:8848/
+```
+
+---
+
+## 2. 目录结构（逻辑 / 数据 分离）
+
+```
+serve/
+├── core/                      ★ 处理逻辑（全部进 Git）
+│   ├── paths.py               唯一的数据路径来源（data/ 统一布局）
+│   ├── params.py              ★ 唯一的阈值/参数来源（策略/过滤/涨跌停规则）
+│   ├── fetchers/              抓取层
+│   │   ├── channel_*.py       行情通道：新浪/腾讯/东财/网易/baostock（自动切换）
+│   │   ├── multi_fetcher.py   多源熔断调度
+│   │   ├── stock_converter.py 代码/字段格式转换
+│   │   ├── shares.py          历史流通股本(新浪) + enrich 单票任务
+│   │   └── maps.py            股票列表/股本快照/板块题材/行业/龙虎榜
+│   ├── enrich.py              日线 → 换手率/涨跌停/逐日流通市值
+│   ├── candidates.py          2buy + 横盘 候选池特征
+│   ├── support.py             涨停支撑法 候选池特征
+│   ├── context.py             板块/题材/龙虎榜 上下文特征
+│   ├── resonance.py           板块/行业 共振日序列
+│   ├── rules.py               三大策略的选股规则（读 params）
+│   ├── lowpos.py              低位/股性指标 (pos120 / gain15 / dd15)
+│   ├── winrate.py             经验胜率（替代"分数"）
+│   ├── signals.py             生成最终信号表
+│   ├── export.py              最近一周 xlsx 导出
+│   └── update.py              ★ 更新流水线
+├── api/server.py              Flask（只做 HTTP，业务全在 core）
+├── static/                    index.html / app.js / style.css / echarts.min.js
+├── scripts/
+│   ├── bootstrap.py           首次初始化数据
+│   └── update.py              增量更新（手动/定时都调它）
+├── data/                      ★ 所有数据（.gitignore，不进 Git）
+│   ├── raw/a_stock_daily_all/ 原始日线 CSV（一只一个文件）
+│   ├── raw/market_cap.csv     股本/市值快照
+│   ├── raw/stock_list.txt     股票列表
+│   ├── float_shares/          历史流通股本
+│   ├── enriched/              日线+换手率+涨跌停+流通市值
+│   ├── candidates/            cand_2buy / cand_sideways / cand_support
+│   ├── maps/                  行业/板块/龙虎榜/共振日序列
+│   ├── signals/               最终信号表
+│   ├── exports/               recent_week.xlsx
+│   ├── status/                update_status.json
+│   └── logs/
+├── run.sh / auto_update.sh
+├── requirements.txt
+└── .gitignore
+```
+
+**改逻辑只看两处**：阈值 → `core/params.py`；路径 → `core/paths.py`。
+
+---
+
+## 3. 更新流水线（`core/update.py`）
+
+| 阶段 | 作用 | 大概耗时 |
+|---|---|---|
+| `bootstrap` | 首次全量：列表→行情→股本/enrich→映射→共振→候选池→信号→xlsx | 1~3 小时 |
+| `raw` | 增量补最原始日线（只拉缺失日期；盘中跑会覆盖当天） | 1~3 分钟 |
+| `enrich` | 补流通股本 → 换手率/涨跌停/逐日流通市值 | 股票数 × 0.3s |
+| `maps` | 板块题材(东财)/行业(新浪)/龙虎榜(东财) | 1~5 分钟 |
+| `resonance` | 板块/行业共振日序列 | ~1 分钟 |
+| `candidates` | 只重算最近 45 个交易日的候选池并合并（`--full` 全量） | 2~5 分钟 |
+| `signals` | 三大策略信号表（含低位过滤、胜率） | ~10 秒 |
+| `xlsx` | 导出最近一周「原始 + 加工 + 信号」 | ~1 分钟 |
+
+```bash
+python3 scripts/update.py                                   # 全流程增量
+python3 scripts/update.py --stages xlsx                     # 只导 xlsx
+python3 scripts/update.py --stages candidates --full        # 候选池全量重算
+python3 scripts/update.py --limit 100 --stages raw,enrich   # 调试
+```
+
+Python 里同一入口：
+
+```python
+from core import update
+update.run(stages=["raw", "enrich", "candidates", "signals", "xlsx"])
+```
+
+---
+
+## 4. 网页功能
+
+- 顶部 4 个按钮：`🔥 今日推荐` + 三大策略（2buy 双杀 / 横盘 / 涨停支撑法）
+- `🔄 更新数据`：后台跑上面流水线，页面 2 秒轮询进度，完成后自动刷新数据
+- `⬇ 近一周xlsx`：下载最近一周原始/加工/信号三张表
+- 网格：每个交易日一张卡；股票卡显示 档位 / 低位 / 行业 / 20日N板 / 胜率
+- 点股票 → 全历史日K（信号日自动居中、成交量、MA5/10/20/60，tooltip 含周几/换手/当日流通市值）
+- 档位筛选：`🔥仅高概率档` / 各子类型
+
+## 5. 每日自动更新
+
+内置调度：**工作日 15:40** 自动跑一次（`UPDATE_HOUR` / `UPDATE_MINUTE` / `AUTO_UPDATE=0` 可调）。
+也可用 cron：
+
+```bash
+40 15 * * 1-5 /path/to/serve/auto_update.sh >> /path/to/serve/data/logs/cron.log 2>&1
+```
+（用 cron 时启动加 `AUTO_UPDATE=0`）
+
+## 6. 接口
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/strategies` | 三策略元信息 + 命中统计 |
+| `GET /api/latest` | 今日推荐（三策略最近信号日各前3） |
+| `GET /api/strategy_detail?strategy=` | 策略详情 / 逐年表现 |
+| `GET /api/months?strategy=` / `GET /api/days?...` | 月份 / 每日信号 |
+| `GET /api/kline?code=&date=&strategy=` | 个股K线 + 信号日指标 + 行业/板块 |
+| `POST /api/update[?stages=...][&lookback=60]` | 触发更新（异步） |
+| `GET /api/update/status` | 进度 / 日志 / 上次完成时间 |
+| `GET /api/download/xlsx` | 下载近一周 xlsx |
+
+## 7. 注意
+
+- 需要外网：新浪(行情/股本)、腾讯(行情/股本)、东财(板块/龙虎榜)、网易、baostock(兜底)；`maps`/`lhb` 需要 `akshare`
+- 生产用 gunicorn 请 **`-w 1`**（避免多进程同时跑更新）：`gunicorn -w 1 --threads 8 -b 0.0.0.0:8848 "api.server:app"`
+- `data/` 体积参考：raw 949MB + enriched 838MB + candidates 446MB ≈ 2.2GB
+- 只想给别人「只读」看：无需部署服务，另有一套纯静态演示包
