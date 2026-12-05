@@ -83,7 +83,7 @@ def load_signals():
     for key in STRATEGIES:
         p = os.path.join(DATA, f"signals_{key}.parquet")
         if not os.path.exists(p):
-            print(f"[WARN] 缺少 {p}, 请先运行 python3 web/build_signals.py")
+            print(f"[WARN] 缺少 {p}, 请先运行: python3 scripts/bootstrap.py (或 scripts/update.py --stages signals)")
             continue
         d = pd.read_parquet(p)
         d["date"] = pd.to_datetime(d["date"])
