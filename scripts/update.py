@@ -24,10 +24,24 @@ def main():
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--full", action="store_true", help="候选池全量重算")
     ap.add_argument("--limit", type=int, default=0, help="只处理前 N 只(调试)")
+    ap.add_argument("--force", action="store_true", help="忽略正在运行的任务, 强制启动")
+    ap.add_argument("--reset-status", action="store_true", help="只重置卡住的状态")
     a = ap.parse_args()
+
+    if a.reset_status:
+        update.reset_status("update --reset-status")
+        return
+
+    st = update.read_status()
+    if st.get("state") == "running" and not update._status_is_live(st):
+        print("· 检测到上次任务异常中断, 已自动重置状态")
     stages = [s.strip() for s in a.stages.split(",") if s.strip()]
-    update.run(stages=stages, lookback=a.lookback, workers=a.workers,
-               full=a.full, limit=a.limit)
+    r = update.run(stages=stages, lookback=a.lookback, workers=a.workers,
+                   full=a.full, limit=a.limit, force=a.force)
+    if isinstance(r, dict) and r.get("skipped"):
+        print("\n⚠ 没有执行：还有一个更新任务在跑")
+        print("  看进度:  cat data/status/update_status.json")
+        print("  确实是僵尸时:  python3 scripts/update.py --reset-status")
 
 
 if __name__ == "__main__":

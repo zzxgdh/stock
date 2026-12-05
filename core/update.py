@@ -21,6 +21,7 @@
 import os
 import glob
 import json
+import socket
 import threading
 from datetime import datetime, timedelta
 
@@ -32,6 +33,9 @@ from core import params as CFG
 ALL_STAGES = ["raw", "enrich", "maps", "resonance", "candidates", "signals", "xlsx"]
 UPDATE_STAGES = ["raw", "enrich", "candidates", "signals", "xlsx"]
 DEFAULT_LOOKBACK = CFG.UPDATE_LOOKBACK
+HOST = socket.gethostname()
+STALE_HOURS = int(os.environ.get("UPDATE_STALE_HOURS", "6"))
+
 
 
 # ---------------- 状态 ----------------
@@ -375,17 +379,82 @@ def _stage_call(s, workers=8, lookback=DEFAULT_LOOKBACK, full=False, limit=0):
     return None
 
 
-def run(stages=None, lookback=DEFAULT_LOOKBACK, workers=8, full=False, limit=0):
+def _pid_alive(pid) -> bool:
+    """进程是否还活着（僵尸状态识别）"""
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True      # 进程存在但没有权限探测
+    except OSError:
+        return False
+
+
+def _status_is_live(st=None, stale_hours=None) -> bool:
+    """当前 status 是否代表「真的有一个任务在跑」
+
+    以下都算僵尸状态（可安全接管）:
+      - state 不是 running
+      - 没有 pid / pid 已不存在（被 kill、Ctrl-C、OOM）
+      - 来自别的机器（从老机器拷过来的 data/）
+      - 开始时间超过 stale_hours（默认 6 小时）
+    """
+    st = st or read_status()
+    if st.get("state") != "running":
+        return False
+    pid = st.get("pid")
+    if not pid or int(pid) == os.getpid():
+        return False
+    if st.get("host") and st.get("host") != HOST:
+        return False
+    if not _pid_alive(pid):
+        return False
+    stale_hours = stale_hours or STALE_HOURS
+    try:
+        started = datetime.strptime(st.get("started", ""), "%Y-%m-%d %H:%M:%S")
+        if (datetime.now() - started).total_seconds() > stale_hours * 3600:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def reset_status(reason="手动重置"):
+    """清掉状态（把僵尸的 running 状态解除）"""
+    try:
+        if os.path.exists(P.STATUS_PATH):
+            os.remove(P.STATUS_PATH)
+    except Exception:
+        pass
+    _write_status(state="idle", pid=None, progress=0, stage=None,
+                  message=reason, result=None, error=None)
+    _log(f"状态已重置: {reason}")
+
+
+def run(stages=None, lookback=DEFAULT_LOOKBACK, workers=8, full=False, limit=0,
+        force=False):
     stages = [s for s in (stages or UPDATE_STAGES) if s in ALL_STAGES or s == "bootstrap"]
     st = read_status()
-    if st.get("state") == "running" and st.get("pid") not in (None, os.getpid()):
-        _log("已有更新任务在跑, 跳过本次")
-        return {"skipped": True}
+    if _status_is_live(st):
+        if not force:
+            _log(f"已有更新任务在跑(pid={st.get('pid')}), 跳过本次;  "
+                 f"确认对方已死可加 --force 或运行 reset_status()")
+            return {"skipped": True}
+        _log(f"收到 --force, 忽略正在运行的任务 pid={st.get('pid')} 继续")
+    elif st.get("state") == "running":
+        _log("检测到上次更新未正常结束(进程已不存在/来自其他机器/超时), 自动重置状态后继续")
 
     P.ensure_dirs()
-    _write_status(state="running", pid=os.getpid(), progress=0,
+    _write_status(state="running", pid=os.getpid(), host=HOST, progress=0,
                   started=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                   stages=stages, message="开始更新", error=None, result=None)
+
     result = {}
     try:
         for s in stages:
