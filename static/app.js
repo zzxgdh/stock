@@ -32,8 +32,16 @@ const DEFAULT_API = {
     const lim = opt.limit ? `&limit=${opt.limit}` : "";
     return getJSON(`/api/days?strategy=${k}&${q}${lim}`);
   },
-  kline: (code, date, k) =>
-    getJSON(`/api/kline?code=${code}&date=${date}&strategy=${k}`),
+  kline: (code, date, k, opt) => {
+    const o = opt || {};
+    let q = `/api/kline?code=${code}&date=${date || ""}&strategy=${k}`;
+    if (o.before) q += `&before=${o.before}`;
+    if (o.after) q += `&after=${o.after}`;
+    if (o.all) q += "&all=1";
+    if (o.limit) q += `&limit=${o.limit}`;
+    if (o.days) q += `&days=${o.days}`;
+    return getJSON(q);
+  },
 };
 const API = window.__API__ || DEFAULT_API;
 
@@ -340,27 +348,7 @@ async function renderToday() {
 
 
 async function openModalByCode(code, date, strategy) {
-  const strat = strategy || state.strategy;
-  $("modal").classList.remove("hidden");
-  $("modalTitle").textContent = `${code}　信号日 ${date}`;
-  $("sigInfo").innerHTML = '<span>加载中…</span>';
-  try {
-    const data = await API.kline(code, date, strat);
-    $("modalTitle").textContent = `${code} ${data.name}　信号日 ${date}`;
-    const st = { code: code, fcap: (data.signal || {}).float_cap,
-                 pos120: (data.signal || {}).pos120, gain15: (data.signal || {}).gain15,
-                 dd15: (data.signal || {}).dd15, lu15: (data.signal || {}).lu_next15,
-                 lu20: (data.signal || {}).lu20, lu30: (data.signal || {}).lu_next30,
-                 ret: (data.signal || {}).fwd_max_ret, industry: data.industry,
-                 v: null };
-    const prevStrat = state.strategy;
-    state.strategy = strat;
-    renderSignalInfo(st, data);
-    state.strategy = prevStrat;
-    drawChart(data, date);
-  } catch (err) {
-    $("sigInfo").innerHTML = `<span style="color:#ff8f8f">取K线失败：${err.message}</span>`;
-  }
+  return openKlineModal(code, date, strategy || state.strategy, null, null, true);
 }
 
 
@@ -465,20 +453,135 @@ async function selectRecent(n) {
 
 
 // ---------------- K线弹窗 ----------------
+// 分段懒加载: 先取「信号日前后约半年」(10~20KB), 更早/更晚的按需异步拉取
 async function openModal(i) {
   if (i < 0 || i >= state.flat.length) return;
   state.idx = i;
   const { day, st } = state.flat[i];
-  $("modal").classList.remove("hidden");
-  $("modalTitle").textContent = `${st.code} ${st.name}　信号日 ${day.date}（${st.subtype}）`;
-  $("sigInfo").innerHTML = '<span>加载中…</span>';
-  try {
-    const data = await API.kline(st.code, day.date, state.strategy);
+  return openKlineModal(st.code, day.date, state.strategy,
+                        `${st.code} ${st.name}　信号日 ${day.date}（${st.subtype}）`, st);
+}
 
-    renderSignalInfo(st, data);
-    drawChart(data, day.date);
+
+async function openKlineModal(code, date, strat, title, st) {
+  state.kline = { loading: false, winStart: null, winSize: null, zoomBound: false };
+  $("modal").classList.remove("hidden");
+  $("modalTitle").textContent = title || `${code}　信号日 ${date}`;
+  $("sigInfo").innerHTML = '<span>加载中…</span>';
+  $("klineBar").innerHTML = "";
+  try {
+    const data = await API.kline(code, date, strat);      // 默认 ±110 天窗口
+    $("modalTitle").textContent =
+      `${code} ${data.name}　信号日 ${date}` + (title && title.indexOf("（") > 0
+        ? title.slice(title.indexOf("（")) : "");
+    const s = st || { code: code, v: null, fcap: (data.signal || {}).float_cap,
+                      pos120: (data.signal || {}).pos120, gain15: (data.signal || {}).gain15,
+                      dd15: (data.signal || {}).dd15, lu15: (data.signal || {}).lu_next15,
+                      lu20: (data.signal || {}).lu_next20, lu30: (data.signal || {}).lu_next30,
+                      ret: (data.signal || {}).fwd_max_ret, industry: data.industry };
+    const prevStrat = state.strategy;
+    state.strategy = strat;
+    renderSignalInfo(s, data);
+    state.strategy = prevStrat;
+    drawChart(data, date);
+    renderKlineBar();
   } catch (err) {
     $("sigInfo").innerHTML = `<span style="color:#ff8f8f">取K线失败：${err.message}</span>`;
+  }
+}
+
+
+function renderKlineBar(busy) {
+  const bar = $("klineBar");
+  const k = state.kline || {};
+  const d = k.data;
+  if (!d || !d.meta) { bar.innerHTML = ""; return; }
+  const m = d.meta;
+  const btn = (t, act, on, cls) =>
+    `<button class="kb-btn ${cls || ""}" ${on ? "" : "disabled"} data-act="${act}">${t}</button>`;
+  bar.innerHTML = `
+    <span class="kb-info">已加载 <b>${m.count}</b> / ${m.total} 根 ·
+      ${m.first} ~ ${m.last}</span>
+    ${btn("⬅ 更早", "prev", m.has_prev)}
+    ${btn("更晚 ➡", "next", m.has_next)}
+    ${btn("全部加载", "all", m.count < m.total)}
+    <span class="kb-loading">${busy ? "加载中…" : ""}</span>`;
+  bar.querySelectorAll(".kb-btn").forEach((b) => {
+    b.onclick = () => {
+      const a = b.dataset.act;
+      if (a === "prev") loadMoreKline("prev");
+      else if (a === "next") loadMoreKline("next");
+      else if (a === "all") loadAllKline();
+    };
+  });
+}
+
+
+async function loadMoreKline(dir) {
+  const k = state.kline;
+  if (!k || !k.data || !k.data.meta || k.loading) return;
+  const m = k.data.meta;
+  if (dir === "prev" && !m.has_prev) return;
+  if (dir === "next" && !m.has_next) return;
+  k.loading = true;
+  renderKlineBar(true);
+  try {
+    const chunk = await API.kline(k.data.code, k.markDate, state.strategy,
+      dir === "prev" ? { before: m.prev_end, limit: 250 }
+                     : { after: m.next_start, limit: 250 });
+    const add = chunk.dates.length;
+    if (!add) return;
+    if (dir === "prev") {
+      k.data.dates = chunk.dates.concat(k.data.dates);
+      k.data.rows = chunk.rows.concat(k.data.rows);
+      ["ma5", "ma10", "ma20", "ma60"].forEach((x) => { k.data[x] = chunk[x].concat(k.data[x]); });
+      if (k.winStart !== null) k.winStart += add;          // 视窗跟着右移, 画面不跳
+    } else {
+      k.data.dates = k.data.dates.concat(chunk.dates);
+      k.data.rows = k.data.rows.concat(chunk.rows);
+      ["ma5", "ma10", "ma20", "ma60"].forEach((x) => { k.data[x] = k.data[x].concat(chunk[x]); });
+    }
+    const cm = chunk.meta;
+    k.data.meta = Object.assign({}, m, {
+      count: k.data.dates.length,
+      first: k.data.dates[0],
+      last: k.data.dates[k.data.dates.length - 1],
+      has_prev: dir === "prev" ? cm.has_prev : m.has_prev,
+      prev_end: dir === "prev" ? cm.prev_end : m.prev_end,
+      has_next: dir === "next" ? cm.has_next : m.has_next,
+      next_start: dir === "next" ? cm.next_start : m.next_start,
+    });
+    drawChart(k.data, k.markDate);
+  } catch (e) {
+    $("sigInfo").insertAdjacentHTML("beforeend",
+      `<span style="color:#ff8f8f">　加载更多失败: ${e.message}</span>`);
+  } finally {
+    k.loading = false;
+    renderKlineBar(false);
+  }
+}
+
+
+async function loadAllKline() {
+  const k = state.kline;
+  if (!k || !k.data || k.loading) return;
+  k.loading = true;
+  renderKlineBar(true);
+  try {
+    const full = await API.kline(k.data.code, k.markDate, state.strategy, { all: 1 });
+    // 保持当前视窗位置: 用日期定位
+    const firstDate = k.data.dates[k.winStart || 0];
+    const total = full.dates.length;
+    full.meta = Object.assign({}, full.meta, { count: total });
+    k.data = full;
+    k.winStart = Math.max(0, full.dates.indexOf(firstDate));
+  } catch (e) {
+    $("sigInfo").insertAdjacentHTML("beforeend",
+      `<span style="color:#ff8f8f">　全部加载失败: ${e.message}</span>`);
+  } finally {
+    k.loading = false;
+    drawChart(k.data, k.markDate);
+    renderKlineBar(false);
   }
 }
 
@@ -586,7 +689,9 @@ function renderGrid() {
 // ---------------- 画K线 ----------------
 function drawChart(data, markDate, win) {
   if (!state.chart) state.chart = echarts.init($("chart"));
-  state.kline = { data: data, markDate: markDate, win: win || state.win || 120 };
+  const k = state.kline = state.kline || {};
+  k.data = data;
+  k.markDate = markDate;
   const dates = data.dates;
   const ohlc = data.rows.map((r) => [r[1], r[2], r[3], r[4]]);   // 开 收 低 高
   const vol = data.rows.map((r) => ({
@@ -595,12 +700,21 @@ function drawChart(data, markDate, win) {
   }));
   const markIdx = dates.indexOf(markDate);
   const n = dates.length;
-  // 视窗: 以信号日为中心, 默认 120 根 (前后各 60 根), 并保证不越界
-  const WIN = Math.min(state.kline.win, n);
-  let startIdx = Math.max(0, n - WIN);
-  if (markIdx >= 0) startIdx = Math.max(0, Math.min(markIdx - Math.floor(WIN / 2), n - WIN));
-  const startPct = n > 0 ? (startIdx / n) * 100 : 0;
-  const endPct = n > 0 ? (Math.min(startIdx + WIN, n) / n) * 100 : 100;
+  // 视窗(用索引定位, 便于分段加载后保持画面不跳)
+  let size, startIdx;
+  if (k.winStart !== null && k.winStart !== undefined) {
+    size = k.winSize || k.win || 120;
+    startIdx = k.winStart;
+  } else {
+    size = Math.min(win || k.win || 120, n);
+    startIdx = markIdx >= 0
+      ? Math.max(0, Math.min(markIdx - Math.floor(size / 2), n - size))
+      : Math.max(0, n - size);
+  }
+  startIdx = Math.max(0, Math.min(startIdx, Math.max(0, n - 1)));
+  size = Math.max(10, Math.min(size, n - startIdx));
+  k.winStart = startIdx;
+  k.winSize = size;
   const upColor = "#ef232a", downColor = "#14b143";
 
 
@@ -648,8 +762,10 @@ function drawChart(data, markDate, win) {
         axisLabel: { color: "#8fa0b4", fontSize: 10 }, splitLine: { show: false } },
     ],
     dataZoom: [
-      { type: "inside", xAxisIndex: [0, 1], start: startPct, end: endPct },
-      { type: "slider", xAxisIndex: [0, 1], start: startPct, end: endPct, height: 16,
+      { type: "inside", xAxisIndex: [0, 1],
+        startValue: startIdx, endValue: startIdx + size - 1 },
+      { type: "slider", xAxisIndex: [0, 1],
+        startValue: startIdx, endValue: startIdx + size - 1, height: 16,
         bottom: 6, borderColor: "#3b4c61", backgroundColor: "#2a3644",
         fillerColor: "rgba(61,126,255,.15)", handleStyle: { color: "#3d7eff" },
         textStyle: { color: "#9fb0c4", fontSize: 10 } },
@@ -681,8 +797,29 @@ function drawChart(data, markDate, win) {
       { name: "成交量", type: "bar", xAxisIndex: 1, yAxisIndex: 1, data: vol },
     ],
   };
+  k.rendering = true;
   state.chart.setOption(option, true);
   state.chart.resize();
+  setTimeout(() => { k.rendering = false; }, 300);
+
+  // 缩放/平移 → 记录视窗位置; 拖到最左端自动加载更早的数据
+  if (!k.zoomBound) {
+    k.zoomBound = true;
+    state.chart.on("datazoom", (e) => {
+      const cur = state.kline;
+      if (!cur || !cur.data || cur.rendering) return;
+      const dz = (e.batch && e.batch[0]) || e;
+      const nn2 = cur.data.dates.length;
+      const s = Math.max(0, Math.round(dz.start / 100 * nn2));
+      const en = Math.min(nn2, Math.round(dz.end / 100 * nn2));
+      cur.winStart = s;
+      cur.winSize = Math.max(10, en - s);
+      // 已经看到最左边 且 还有更早的数据 → 静默续拉
+      if (dz.start <= 0.5 && cur.data.meta && cur.data.meta.has_prev && !cur.loading) {
+        loadMoreKline("prev");
+      }
+    });
+  }
 }
 
 function closeModal() { $("modal").classList.add("hidden"); }
@@ -707,10 +844,13 @@ window.addEventListener("DOMContentLoaded", async () => {
   window.addEventListener("resize", () => state.chart && state.chart.resize());
   document.querySelectorAll(".win").forEach((b) => {
     b.onclick = () => {
-      if (!state.kline) return;
+      if (!state.kline || !state.kline.data) return;
       state.win = parseInt(b.dataset.win, 10);
       document.querySelectorAll(".win").forEach((x) =>
         x.classList.toggle("active", x.dataset.win === b.dataset.win));
+      // 重新以信号日为中心
+      state.kline.winStart = null;
+      state.kline.winSize = state.win;
       drawChart(state.kline.data, state.kline.markDate, state.win);
     };
   });

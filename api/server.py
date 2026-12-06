@@ -379,9 +379,32 @@ def api_days():
 
 @app.route("/api/kline")
 def api_kline():
+    """个股K线（支持分段懒加载，适配 1Mbps 小带宽）
+
+    参数:
+      code/date/strategy   同前
+      before=<date>        取该日之前的 limit 根（更早数据）
+      after=<date>         取该日之后的 limit 根（更晚数据）
+      all=1                全历史
+      不传 before/after/all  → 以 date 为中心 ±days 天（默认 110 天 ≈ 半年）
+      limit                分段大小(默认 200)
+    """
     code = request.args.get("code", "").zfill(6)
     date = request.args.get("date", "")
     key = request.args.get("strategy", "2buy")
+    before = request.args.get("before") or ""
+    after = request.args.get("after") or ""
+    want_all = request.args.get("all") == "1"
+
+    def _int(name, dflt):
+        try:
+            return int(request.args.get(name, "") or dflt)
+        except ValueError:
+            return dflt
+
+    limit = _int("limit", 200)
+    half_days = _int("days", 110)
+
     p = os.path.join(ENRICHED, f"{code}.parquet")
     if not os.path.exists(p):
         return jsonify(error=f"没有 {code} 的本地数据"), 404
@@ -398,14 +421,34 @@ def api_kline():
     if not len(df):
         return jsonify(error=f"{code} 无有效K线数据"), 404
     name = str(df["name"].iloc[-1])
+    total = len(df)
     close = df["close"].astype(float)
 
+    # ---------- 窗口选择 ----------
+    # 注意: 这里不能 reset_index, 后面要用「原始位置」判断前后是否还有数据
+    if before:
+        sel = df[df["date"] < pd.Timestamp(before)].tail(limit)
+    elif after:
+        sel = df[df["date"] > pd.Timestamp(after)].head(limit)
+    elif want_all:
+        sel = df
+    elif date:
+        d0 = pd.Timestamp(date)
+        half = pd.Timedelta(days=half_days)
+        sel = df[(df["date"] >= d0 - half) & (df["date"] <= d0 + half)]
+    else:
+        sel = df.tail(limit)
+
+    if not len(sel):
+        return jsonify(error=f"{code} 该区间无数据"), 404
+
+    # 均线按「全历史」算, 再截取窗口 → 窗口首根也有正确的 MA
     def ma(n):
-        return [_n(v) if i >= n - 1 else None
-                for i, v in enumerate(close.rolling(n, min_periods=n).mean())]
+        full = close.rolling(n, min_periods=n).mean()
+        return [_n(full.iloc[i]) for i in sel.index]
 
     rows = []
-    for _, r in df.iterrows():
+    for _, r in sel.iterrows():
         rows.append([
             r["date"].strftime("%Y-%m-%d"),
             round(float(r["open"]), 2), round(float(r["close"]), 2),
@@ -432,7 +475,6 @@ def api_kline():
     except Exception:
         pass
 
-
     sig = {}
     if key in _SIG and date:
         d = _SIG[key]
@@ -447,9 +489,23 @@ def api_kline():
             sig["subtype"] = str(r["subtype"]) if "subtype" in hit.columns else ""
             sig["date"] = date
 
+    # ---------- 分段加载用的元信息 ----------
+    i0, i1 = int(sel.index[0]), int(sel.index[-1])
+    meta = {
+        "total": total,
+        "count": len(sel),
+        "full_first": df["date"].iloc[0].strftime("%Y-%m-%d"),
+        "full_last": df["date"].iloc[-1].strftime("%Y-%m-%d"),
+        "first": rows[0][0], "last": rows[-1][0],
+        "has_prev": i0 > 0,
+        "has_next": i1 < total - 1,
+        "prev_end": df["date"].iloc[i0 - 1].strftime("%Y-%m-%d") if i0 > 0 else None,
+        "next_start": df["date"].iloc[i1 + 1].strftime("%Y-%m-%d") if i1 < total - 1 else None,
+    }
+
     return jsonify(code=code, name=name, dates=[r[0] for r in rows], rows=rows,
                    ma5=ma(5), ma10=ma(10), ma20=ma(20), ma60=ma(60), signal=sig,
-                   industry=industry, boards=boards)
+                   industry=industry, boards=boards, meta=meta)
 
 
 
