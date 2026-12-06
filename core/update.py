@@ -74,18 +74,27 @@ def _log(msg):
 
 
 def _last_date(path):
+    """文件里最后一个有效交易日期 (跳过表头/空行; 只有表头时返回 None)"""
     try:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
             if size == 0:
                 return None
-            f.seek(-min(4096, size), os.SEEK_END)
-            tail = f.read(min(4096, size)).decode("utf-8-sig", errors="ignore")
-            ls = [x for x in tail.strip().split("\n") if x]
-            return ls[-1].split(",")[0] if ls else None
+            f.seek(-min(8192, size), os.SEEK_END)
+            tail = f.read(min(8192, size)).decode("utf-8-sig", errors="ignore")
+            lines = [x for x in tail.strip().split("\n")
+                     if x and not x.startswith("date,")]
+            if not lines:
+                return None
+            last = lines[-1].split(",")[0].strip()
+            # 必须是 YYYY-MM-DD，否则视为脏数据
+            if len(last) == 10 and last[4] == "-" and last[7] == "-":
+                return last
+            return None
     except Exception:
         return None
+
 
 
 def _ncols(path):
@@ -111,6 +120,7 @@ def stage_raw(workers=8, limit=0):
     stats = {"updated": 0, "skipped": 0, "failed": 0}
     done = 0
     lock = threading.Lock()
+    errs = {}
 
     def one(path):
         nonlocal done
@@ -123,13 +133,16 @@ def stage_raw(workers=8, limit=0):
                 if ld else "2001-01-01"
             bars = StockDataFetcher().fetch(convert_code(code), start, today)
             if not bars:
+                errs["空数据(可能是代码/数据源不匹配)"] = errs.get("空数据(可能是代码/数据源不匹配)", 0) + 1
                 return "failed"
             df = to_target_format(bars)
             if _ncols(path) == 9:
                 df = df.iloc[:, :-1]
             df.to_csv(path, mode="a", index=False, header=False, encoding="utf-8-sig")
             return "updated"
-        except Exception:
+        except Exception as ex:
+            k = f"{type(ex).__name__}: {str(ex)[:60]}"
+            errs[k] = errs.get(k, 0) + 1
             return "failed"
         finally:
             with lock:
@@ -145,8 +158,17 @@ def stage_raw(workers=8, limit=0):
                 stats[fu.result()] += 1
             except Exception:
                 stats["failed"] += 1
+    if errs:
+        top = sorted(errs.items(), key=lambda x: -x[1])[:3]
+        _log("[raw] 失败原因 Top3: " + " | ".join(f"{k}×{v}" for k, v in top))
     _log(f"[raw] 完成: 更新 {stats['updated']} / 已最新 {stats['skipped']} / 失败 {stats['failed']}")
+    if stats["updated"] + stats["skipped"] == 0:
+        raise RuntimeError(
+            f"[raw] 一只都没成功({stats['failed']} 只失败)。请检查: "
+            f"① 能否访问行情源(新浪/腾讯/东财) ② data/raw/stock_list.txt 是否存在 "
+            f"③ 失败原因见上面的 Top3")
     return stats
+
 
 
 # ---------------- 阶段 2: 换手率/涨跌停 enrich ----------------
@@ -180,7 +202,13 @@ def stage_enrich(force=False, limit=0):
                 _write_status(progress=round(done / len(todo) * 100, 1))
                 _log(f"[enrich] {done}/{len(todo)}")
     _log(f"[enrich] 完成: 更新 {stats['ok']} / 失败 {stats['fail']}")
+    if stats["ok"] == 0 and stats["fail"] > 0:
+        raise RuntimeError(
+            f"[enrich] {stats['fail']} 只全部失败。常见原因: "
+            f"① 新浪流通股本接口不通(https://stock.finance.sina.com.cn) "
+            f"② data/raw/market_cap.csv 缺失(兜底用它) ③ 原始CSV里没有数据(先跑 raw)")
     return stats
+
 
 
 # ---------------- 阶段 3: 映射 (板块/行业/龙虎榜) ----------------
@@ -203,11 +231,19 @@ def stage_maps(skip_lhb=False):
 
 # ---------------- 阶段 4: 共振 ----------------
 def stage_resonance():
+    import glob as _g
+    n = len(_g.glob(os.path.join(P.ENRICHED_DIR, "*.parquet")))
+    if n == 0:
+        msg = ("[resonance] 跳过: data/enriched 里没有数据。"
+               "请先成功跑完 raw + enrich (看上面 raw/enrich 的失败原因)")
+        _log(msg)
+        return {"skipped": True, "reason": msg}
     from core.resonance import main as build_resonance
-    _log("[resonance] 重建板块/行业共振 ...")
+    _log(f"[resonance] 重建板块/行业共振 (基于 {n} 只) ...")
     build_resonance()
     _log("[resonance] 完成")
     return True
+
 
 
 # ---------------- 阶段 5: 候选池 (增量) ----------------
@@ -237,6 +273,8 @@ def stage_candidates(lookback=DEFAULT_LOOKBACK, workers=16, full=False, limit=0)
     from core.context import add_context
 
     files = sorted(glob.glob(os.path.join(P.ENRICHED_DIR, "*.parquet")))
+    if not files:
+        raise RuntimeError("[candidates] data/enriched 为空, 请先成功跑完 raw + enrich")
     if limit:
         files = files[:limit]
     _log(f"[candidates] {'全量' if full else f'最近约 {lookback} 个交易日'} / 股票 {len(files)} 只")
