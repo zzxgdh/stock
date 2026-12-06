@@ -64,14 +64,12 @@ def convert_code(code: str) -> str:
     'sz.300750'
     >>> convert_code("688001")
     'sh.688001'
+    >>> convert_code("920000")     # 北交所新代码段
+    'bj.920000'
+    >>> convert_code("430047")     # 北交所老代码段
+    'bj.430047'
     """
-    pure_code = code.split(".")[-1].strip()
+    from core.board import market_prefix
 
-    if pure_code.startswith(("6", "9")):
-        return f"sh.{pure_code}"
-    elif pure_code.startswith(("0", "3")):
-        return f"sz.{pure_code}"
-    elif pure_code.startswith(("4", "8")):
-        return f"bj.{pure_code}"
-    else:
-        return f"sz.{pure_code}"
+    pure_code = code.split(".")[-1].strip()
+    return f"{market_prefix(pure_code)}.{pure_code}"

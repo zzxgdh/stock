@@ -456,12 +456,17 @@ def main():
     ap.add_argument("--debug", action="store_true")
     ap.add_argument("--no-scheduler", action="store_true", help="关闭每日自动更新线程")
     args = ap.parse_args()
-    print("载入信号表 ...")
-    load_signals()
+    if not _SIG:
+        load_signals()
     if not args.no_scheduler:
         start_scheduler()
     print(f"服务启动: http://{args.host}:{args.port}/")
     app.run(host=args.host, port=args.port, debug=args.debug, threaded=True)
+
+
+# 模块导入时即载入信号表
+# gunicorn -w 1 "api.server:app" 只 import 不执行 main(), 不在这里载入的话所有接口都是空的
+load_signals()
 
 
 if __name__ == "__main__":

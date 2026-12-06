@@ -138,3 +138,19 @@ update.run(stages=["raw", "enrich", "candidates", "signals", "xlsx"])
 - 生产用 gunicorn 请 **`-w 1`**（避免多进程同时跑更新）：`gunicorn -w 1 --threads 8 -b 0.0.0.0:8848 "api.server:app"`
 - `data/` 体积参考：raw 949MB + enriched 838MB + candidates 446MB ≈ 2.2GB
 - 只想给别人「只读」看：无需部署服务，另有一套纯静态演示包
+
+## 8. 北交所 / 限流（2026-12 修复）
+
+**北交所**：`43/83/87/88` 老段 + `920` 新段，统一由 `core/board.py` 判定：
+- `convert_code("920000") → bj.920000`（之前错判成 `sh.`）
+- 新浪/腾讯/新浪实时通道的 `bj` 前缀改为 `bj`（之前错写成 `sh`，导致全部取不到）
+- 涨跌停按 **30%** 计算（之前 920 段被当主板 10%，会产生假涨停）
+
+**行情源限流**：raw 阶段默认每次请求间隔 `RAW_SLEEP=0.15` 秒；被限流时调大：
+```bash
+RAW_SLEEP=1 python3 scripts/update.py --stages raw --workers 2
+python3 scripts/update.py --stages raw --raw-sleep 1 --workers 2   # 等价写法
+```
+**非交易日不再空跑**：周末/节假日跑更新时，增量目标自动取最近工作日，
+已是最新的股票直接 `skipped`，不会给全市场发一遍注定没数据的请求。
+

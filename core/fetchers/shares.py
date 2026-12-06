@@ -152,7 +152,8 @@ def task_one(csv_path: str, force: bool):
         except Exception:
             float_df = None
     if float_df is None or force:
-        market = "sh" if code.startswith(("6", "9")) else "sz"
+        from core.board import market_prefix
+        market = market_prefix(code)          # sh / sz / bj (含北交所 920 段)
         float_df = fetch_float_shares(f"{market}{code}")
         if float_df is None:
             float_df = fallback_float_shares(code)      # 新浪无数据时兜底

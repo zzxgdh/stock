@@ -46,16 +46,9 @@ def round_half_up(x: float, nd: int = 2) -> float:
 
 
 def limit_rate_of(code: str, name: str = "") -> float:
-    """按板块/ST 返回当日涨跌停幅度"""
-    c = code.zfill(6)
-    is_st = "ST" in name.upper()
-    if c.startswith(("300", "301", "688", "689")):
-        return LIMIT_RATE["gem"]
-    if c.startswith(("4", "8")):
-        return LIMIT_RATE["bj"]
-    if is_st:
-        return LIMIT_RATE["st"]
-    return LIMIT_RATE["main"]
+    """按板块/ST 返回当日涨跌停幅度（实现见 core/board.py，含北交所 920 段）"""
+    from core.board import limit_rate_of as _rate
+    return _rate(code, name)
 
 
 def enrich_daily(df: pd.DataFrame, name: str, float_df: pd.DataFrame | None) -> pd.DataFrame:

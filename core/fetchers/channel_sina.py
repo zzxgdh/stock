@@ -24,7 +24,7 @@ class SinaChannel(BaseChannel):
     STOCK_MARKET_MAP = {
         "sh": "sh",
         "sz": "sz",
-        "bj": "sh",
+        "bj": "bj",     # 北交所(43/83/87/88/920)新浪用 bj 前缀; 写成 sh 会拿到 null
     }
 
     def fetch_daily_bars(
@@ -138,7 +138,7 @@ class SinaChannel(BaseChannel):
         """
         try:
             market, scode = code.split(".")
-            query_code = f"{'sh' if market in ('sh', 'bj') else 'sz'}{scode}"
+            query_code = f"{self.STOCK_MARKET_MAP.get(market, 'sh')}{scode}"
 
             url = f"http://hq.sinajs.cn/list={query_code}"
             headers = {"Referer": "https://finance.sina.com.cn"}

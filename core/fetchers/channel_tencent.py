@@ -22,7 +22,7 @@ class TencentChannel(BaseChannel):
     STOCK_MARKET_MAP = {
         "sh": "sh",
         "sz": "sz",
-        "bj": "sh",   # 北交所用 sh 前缀查询
+        "bj": "bj",   # 北交所(43/83/87/88/920)腾讯用 bj 前缀
     }
 
     # 单次请求最大条数（300条约覆盖1年+交易日数据，足够了）

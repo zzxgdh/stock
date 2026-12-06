@@ -20,7 +20,7 @@ class SinaRealtimeChannel(BaseChannel):
     STOCK_MARKET_MAP = {
         "sh": "sh",
         "sz": "sz",
-        "bj": "sh",
+        "bj": "bj",   # 北交所(43/83/87/88/920)新浪实时用 bj 前缀
     }
 
     def fetch_daily_bars(

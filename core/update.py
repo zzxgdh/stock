@@ -23,6 +23,7 @@ import glob
 import json
 import socket
 import threading
+import time
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -35,6 +36,8 @@ UPDATE_STAGES = ["raw", "enrich", "candidates", "signals", "xlsx"]
 DEFAULT_LOOKBACK = CFG.UPDATE_LOOKBACK
 HOST = socket.gethostname()
 STALE_HOURS = int(os.environ.get("UPDATE_STALE_HOURS", "6"))
+# raw 阶段每次行情请求后的间隔(秒)。8 并发无间隔打全市场会被新浪/东财限流。
+RAW_SLEEP = float(os.environ.get("RAW_SLEEP", "0.15"))
 
 
 
@@ -106,16 +109,36 @@ def _ncols(path):
 
 
 # ---------------- 阶段 1: 原始日线 ----------------
-def stage_raw(workers=8, limit=0):
+def _last_weekday(d=None):
+    """最近的工作日(周一~周五, 含当天)
+
+    周末/节假日跑更新时用它当「增量目标日期」: 数据本来就只到最近的交易日,
+    若拿 today 当目标, 每只股票都会发一次注定拿不到新数据的请求
+    (5223 只 → 直接被新浪/东财限流, 日志里一片「所有数据源均失败」)。
+    """
+    d = d or datetime.now().date()
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def stage_raw(workers=8, limit=0, sleep=None):
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from core.fetchers.multi_fetcher import StockDataFetcher
     from core.fetchers.stock_converter import to_target_format, convert_code
+
+    if sleep is None:
+        sleep = RAW_SLEEP
 
     files = sorted(glob.glob(os.path.join(P.RAW_DIR, "*.csv")))
     if limit:
         files = files[:limit]
     today = datetime.now().strftime("%Y-%m-%d")
-    _log(f"[raw] 原始日线: {len(files)} 只, 目标日期 {today}")
+    target = _last_weekday().strftime("%Y-%m-%d")
+    if target != today:
+        _log(f"[raw] 今天 {today} 非交易日 → 增量目标用 {target}（不会空打全市场）")
+    _log(f"[raw] 原始日线: {len(files)} 只, 目标日期 {target}"
+         + (f", 请求间隔 {sleep}s" if sleep else ", 无间隔"))
 
     stats = {"updated": 0, "skipped": 0, "failed": 0}
     done = 0
@@ -127,13 +150,15 @@ def stage_raw(workers=8, limit=0):
         code = os.path.basename(path).split("_")[0]
         try:
             ld = _last_date(path)
-            if ld and ld >= today:
+            if ld and ld >= target:
                 return "skipped"
             start = (datetime.strptime(ld, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d") \
                 if ld else "2001-01-01"
-            bars = StockDataFetcher().fetch(convert_code(code), start, today)
+            if sleep:
+                time.sleep(sleep)
+            bars = StockDataFetcher().fetch(convert_code(code), start, target)
             if not bars:
-                errs["空数据(可能是代码/数据源不匹配)"] = errs.get("空数据(可能是代码/数据源不匹配)", 0) + 1
+                errs["空数据(数据源限流/代码无数据)"] = errs.get("空数据(数据源限流/代码无数据)", 0) + 1
                 return "failed"
             df = to_target_format(bars)
             if _ncols(path) == 9:
@@ -371,7 +396,7 @@ def stage_xlsx(days=None):
 
 
 # ---------------- 首次初始化 ----------------
-def stage_bootstrap(workers=8, skip_lhb=False, limit=0):
+def stage_bootstrap(workers=8, skip_lhb=False, limit=0, raw_sleep=None):
     """首次初始化: 从零把数据拉下来并跑通全流程"""
     from core.fetchers.maps import fetch_stock_list, fetch_market_cap, seed_raw_files
     P.ensure_dirs()
@@ -383,7 +408,7 @@ def stage_bootstrap(workers=8, skip_lhb=False, limit=0):
     _log("[bootstrap] 3/8 初始化原始日线文件")
     seed_raw_files(limit=limit)
     _log("[bootstrap] 4/8 拉全量历史行情 (耗时较长)")
-    stage_raw(workers=workers, limit=limit)
+    stage_raw(workers=workers, limit=limit, sleep=raw_sleep)
     _log("[bootstrap] 5/8 流通股本 + 换手率/涨跌停")
     stage_enrich(limit=limit)
     _log("[bootstrap] 6/8 板块 / 行业 / 龙虎榜映射")
@@ -399,9 +424,9 @@ def stage_bootstrap(workers=8, skip_lhb=False, limit=0):
 
 
 # ---------------- 串联执行 ----------------
-def _stage_call(s, workers=8, lookback=DEFAULT_LOOKBACK, full=False, limit=0):
+def _stage_call(s, workers=8, lookback=DEFAULT_LOOKBACK, full=False, limit=0, raw_sleep=None):
     if s == "raw":
-        return stage_raw(workers=workers, limit=limit)
+        return stage_raw(workers=workers, limit=limit, sleep=raw_sleep)
     if s == "enrich":
         return stage_enrich(limit=limit)
     if s == "maps":
@@ -476,7 +501,7 @@ def reset_status(reason="手动重置"):
 
 
 def run(stages=None, lookback=DEFAULT_LOOKBACK, workers=8, full=False, limit=0,
-        force=False):
+        force=False, raw_sleep=None):
     stages = [s for s in (stages or UPDATE_STAGES) if s in ALL_STAGES or s == "bootstrap"]
     st = read_status()
     if _status_is_live(st):
@@ -499,10 +524,11 @@ def run(stages=None, lookback=DEFAULT_LOOKBACK, workers=8, full=False, limit=0,
             _write_status(stage=s, progress=0)
             _log(f"===== 阶段 {s} =====")
             if s == "bootstrap":
-                result["bootstrap"] = stage_bootstrap(workers=workers, limit=limit)
+                result["bootstrap"] = stage_bootstrap(workers=workers, limit=limit,
+                                                      raw_sleep=raw_sleep)
             else:
                 result[s] = _stage_call(s, workers=workers, lookback=lookback,
-                                        full=full, limit=limit)
+                                        full=full, limit=limit, raw_sleep=raw_sleep)
             _write_status(progress=100)
         _write_status(state="done", progress=100,
                       finished=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
