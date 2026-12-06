@@ -263,6 +263,10 @@ def start_scheduler():
     """每天 UPDATE_HOUR:UPDATE_MINUTE 自动更新一次 (周末跳过)"""
     global _last_auto_day
 
+    if not AUTO_ENABLED:
+        print("每日自动更新已关闭 (AUTO_UPDATE=0)")
+        return
+
     def loop():
         global _last_auto_day
         while True:
