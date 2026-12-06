@@ -59,7 +59,8 @@ def fetch_market_cap() -> int:
             codes.append(os.path.basename(f).split("_")[0])
 
     def tcode(c):
-        return ("sh" if c.startswith(("6", "9")) else "sz") + c
+        from core.board import market_prefix
+        return market_prefix(c) + c      # 北交所(43/83/87/88/920) 走 bj 前缀
 
     out = []
     B = 80
