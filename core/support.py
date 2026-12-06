@@ -58,6 +58,11 @@ def scan(path):
     if n < WARMUP + 60:
         return None
     df = df.sort_values("date").reset_index(drop=True)
+    # 丢弃价格为 0 的行(停牌日新浪返回 0, 做分母会产生 inf)
+    df = df[(df["close"] > 0) & (df["low"] > 0) & (df["high"] > 0)].reset_index(drop=True)
+    n = len(df)
+    if n < WARMUP + 60:
+        return None
     name = str(df["name"].iloc[-1])
     if "ST" in name.upper():
         return None
