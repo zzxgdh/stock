@@ -26,7 +26,8 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core import candstore
 from core.paths import CAND_2BUY, CAND_SIDEWAYS, CAND_SUPPORT
-from core.params import FILTERS, LOWPOS, SUPPORT_PARAMS, SUPPORT_TIERS, SIGNAL_START
+from core.params import (FILTERS, LOWPOS, SUPPORT_PARAMS, SUPPORT_TIERS, SIGNAL_START,
+                         BUY2_POST)
 
 # 用于展示的事后结果列
 OUT_COLS = ["lu_next15", "lu_next30", "fwd_max_ret"]
@@ -36,7 +37,7 @@ OUT_COLS = ["lu_next15", "lu_next30", "fwd_max_ret"]
 _COLS_2BUY = [
     "code", "name", "fri_date", "thu_pct", "thu_zhaban", "thu_turn", "fri_turn",
     "two_day_drop", "fri_high_pct", "days_since_lu", "float_cap", "price", "gap_pct",
-    "lu_cnt_20", "max_streak_20",
+    "lu_cnt_20", "max_streak_20", "fri_amt_yi", "vol_ratio",
     "lu_next5", "lu_next10", "lu_next15", "lu_next30", "fwd_max_ret",
 ]
 _COLS_SIDEWAYS = [
@@ -201,9 +202,25 @@ def build_sideways():
 # 支撑法参数 SUPPORT_PARAMS / SUPPORT_TIERS 由 core.params 提供
 
 
+# 2buy 二阶过滤（低位指标算完之后才能用 dd15 等列）
+def post_2buy(d):
+    """实盘强化: 洗盘要够深(前15日回落)、周五换手够大、成交额/放量够、避开超小盘
+
+    数据依据(2299 个候选, 2015~2026):
+      现规则 348 条 → 之后涨>40% 6.6% / 15日≥3板 9.8%
+      加本过滤 90 条 → 之后涨>40% 14.4% / 15日≥3板 17.8%   (训练12%/测试14%, 双段一致)
+    """
+    p = BUY2_POST
+    return ((d["dd15"] <= p["dd15_max"])
+            & (d["fri_turn"] >= p["fri_turn_min"])
+            & (d["fri_amt_yi"] >= p["amt_yi_min"])
+            & (d["vol_ratio"] >= p["vol_ratio_min"])
+            & (d["float_cap"] >= p["float_cap_min"]))
+
+
 STRATEGIES = {
 
-    "2buy": dict(label="2buy 双杀起飞", builder=build_2buy,
+    "2buy": dict(label="2buy 双杀起飞", builder=build_2buy, post=post_2buy,
                  desc="周四跌4%/炸板 + 周五触跌停 + 两日换手>15% + 前期有涨停/炸板"),
     "sideways": dict(label="横盘起飞", builder=build_sideways,
                      desc="横盘N天(振幅<=12%) + 四连小红 / 放量突破 / 连板接力"),
@@ -233,6 +250,11 @@ STRATEGY_META = {
              "必须在低位，不能买在已经拉高的位置"),
             ("股性（新）", "排除「前 15 日涨幅 > 30% 且 已从高点回落 ≥ 30%」的过山车",
              "涨过头又崩掉 = 股性被消耗，后面很难再起"),
+            ("洗盘深度（拟合）", "前 15 日从高点回落 ≥ 5%", "洗得越深、浮筹越干净"),
+            ("周五换手（拟合）", "≥ 18%", "原 15% 太松，18% 以上才是真换手"),
+            ("真金白银（拟合）", "周五成交额 ≥ 2 亿　且　当日额/20日均 ≥ 1.5 倍",
+             "缩量跌停是没人接，放量跌停才是换手洗盘"),
+            ("流通下限（拟合）", "流通市值 ≥ 30 亿", "太小的票容易被庄控、也容易一字板无法进出"),
         ],
 
         "subtypes": {

@@ -44,15 +44,24 @@ def main():
             raw = add_lowpos(raw, "date")
             d, n_pos, n_hot = apply_lowpos(raw)
 
+        pf = cfg.get("post")
+        if pf is not None:
+            keep = pf(d)
+            n_post = int((~keep.fillna(False)).sum())
+            d = d[keep.fillna(False)].copy()
+        else:
+            n_post = 0
+
         cols = [c for c in KEEP if c in d.columns]
         d = d[cols].sort_values(["date", "score"], ascending=[True, False])
         d = add_win_rate(d, key)
         d["date"] = pd.to_datetime(d["date"]).dt.strftime("%Y-%m-%d")
         out = os.path.join(DATA, f"signals_{key}.parquet")
         d.to_parquet(out, index=False)
-        print(f"  {key}: 形态候选 {len(raw):,} -> 低位过滤后 {len(d):,} "
-              f"(位置偏高剔除 {n_pos:,} / 过山车剔除 {n_hot:,}) "
-              f"| {d['date'].min()} ~ {d['date'].max()} | {d['date'].nunique()} 个交易日")
+        print(f"  {key}: 形态候选 {len(raw):,} -> 低位过滤后 {len(d) + n_post:,} "
+              f"(位置偏高剔除 {n_pos:,} / 过山车剔除 {n_hot:,})"
+              + (f" -> 二阶过滤后 {len(d):,} (剔除 {n_post:,})" if n_post else "")
+              + f" | {d['date'].min()} ~ {d['date'].max()} | {d['date'].nunique()} 个交易日")
         print("     子类型: " + ", ".join(f"{k}:{v}"
                                         for k, v in d["subtype"].value_counts().items()))
         print("     胜率: 均值 {:.1f}% 中位 {:.1f}% 最高 {:.1f}%".format(
