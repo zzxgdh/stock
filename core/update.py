@@ -263,9 +263,9 @@ def stage_resonance():
                "请先成功跑完 raw + enrich (看上面 raw/enrich 的失败原因)")
         _log(msg)
         return {"skipped": True, "reason": msg}
-    from core.resonance import main as build_resonance
-    _log(f"[resonance] 重建板块/行业共振 (基于 {n} 只) ...")
-    build_resonance()
+    from core.resonance import build as build_resonance
+    _log(f"[resonance] 重建板块/行业共振 (基于 {n} 只, 分批流式) ...")
+    build_resonance(batch=int(os.environ.get("RESONANCE_BATCH", "400")))
     _log("[resonance] 完成")
     return True
 
