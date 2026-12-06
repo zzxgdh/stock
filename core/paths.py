@@ -38,6 +38,11 @@ CAND_DIR = os.path.join(DATA_ROOT, "candidates")
 CAND_2BUY = os.path.join(CAND_DIR, "cand_2buy.parquet")
 CAND_SIDEWAYS = os.path.join(CAND_DIR, "cand_sideways.parquet")
 CAND_SUPPORT = os.path.join(CAND_DIR, "cand_support.parquet")
+# 按年份分片的目录版(小内存增量用): data/candidates/cand_sideways/2026.parquet ...
+CAND_2BUY_DIR = os.path.join(CAND_DIR, "cand_2buy")
+CAND_SIDEWAYS_DIR = os.path.join(CAND_DIR, "cand_sideways")
+CAND_SUPPORT_DIR = os.path.join(CAND_DIR, "cand_support")
+CAND_TMP_DIR = os.path.join(CAND_DIR, "_tmp")
 
 # ---- 映射 / 共振 ----
 MAP_DIR = os.path.join(DATA_ROOT, "maps")
@@ -66,6 +71,15 @@ def ensure_dirs():
         os.makedirs(d, exist_ok=True)
 
 
+def _cand_ok():
+    """候选池是否可用: 单文件或按年份分片的目录都算"""
+    import glob
+    pairs = ((CAND_2BUY, CAND_2BUY_DIR), (CAND_SIDEWAYS, CAND_SIDEWAYS_DIR),
+             (CAND_SUPPORT, CAND_SUPPORT_DIR))
+    return all(os.path.exists(p) or glob.glob(os.path.join(d, "*.parquet"))
+               for p, d in pairs)
+
+
 def data_ready() -> dict:
     """检查数据是否已初始化（bootstrap 是否跑过）"""
     import glob
@@ -75,6 +89,6 @@ def data_ready() -> dict:
     return {
         "raw": len(raw), "enriched": len(enr), "signals": len(sigs),
         "maps": all(os.path.exists(p) for p in (SECTOR_MAP, BOARD_MAP)),
-        "candidates": all(os.path.exists(p) for p in (CAND_2BUY, CAND_SIDEWAYS, CAND_SUPPORT)),
+        "candidates": _cand_ok(),
         "ready": len(raw) > 0 and len(sigs) > 0,
     }

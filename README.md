@@ -154,3 +154,46 @@ python3 scripts/update.py --stages raw --raw-sleep 1 --workers 2   # 等价写�
 **非交易日不再空跑**：周末/节假日跑更新时，增量目标自动取最近工作日，
 已是最新的股票直接 `skipped`，不会给全市场发一遍注定没数据的请求。
 
+## 9. 小内存（1.8GB）增量支持（2026-12 重构）
+
+**问题**：`cand_sideways` 有 220 万行 × 57 列，旧实现把全市场候选行堆在内存里，
+峰值 4~9GB；`signals` 又整表读取 → 2GB 机器必然 OOM。
+
+**改法**：
+1. **候选池按年份分片**：`data/candidates/cand_sideways/2001.parquet … 2026.parquet`
+   - 增量只重写「当年」那一片，历史片完全不碰
+   - 读取时按「年份范围 + 列裁剪」精确取（`core/candstore.py`）
+2. **扫描结果在子进程内就按 floor 过滤**，只回传需要的几十行
+   （之前回传全历史行，数据堆在进程间管道里，峰值随股票数暴涨）
+3. **`signals` 只读规则真正用到的 ~24 列**（原来读全部 57 列）
+
+**实测（5584 只）**：
+
+| 步骤 | 旧 | 新 |
+|---|---|---|
+| `candidates` 增量（45 日） | 4:04 / 3.24 GB | **0:51 / 672 MB** |
+| `signals` 全量 | 2 GB+ | **10 s / ~0.9 GB** |
+| `candidates --full` | 4~9 GB | 峰值 ≈ 单年份分片（0.5~1 GB） |
+
+结果一致性：三个信号表与重构前**逐位一致**（287 / 9,886 / 2,207 条）；
+分片总行数与旧单文件完全相等。
+
+**首次迁移（只需一次，建议在大内存机器上跑）**：
+
+```bash
+python3 scripts/migrate_candidates.py --check    # 看现状
+python3 scripts/migrate_candidates.py            # 切成按年份分片(原单文件保留)
+# 确认无误后可删旧单文件省 550MB:  rm data/candidates/cand_*.parquet
+```
+
+> 迁移要把旧的单文件整块解压，峰值约 1.4GB（旧 parquet 只有一个 row group）。
+> 迁移完把分片目录一起传给小内存服务器即可，服务器上不需要再迁移。
+
+**1.8GB 服务器的日常更新**：
+
+```bash
+export RESONANCE_BATCH=200                       # 共振分批更省内存
+python3 scripts/update.py                        # raw+enrich+candidates+signals+xlsx
+```
+
+

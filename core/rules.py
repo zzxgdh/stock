@@ -24,11 +24,43 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from core import candstore
 from core.paths import CAND_2BUY, CAND_SIDEWAYS, CAND_SUPPORT
-from core.params import FILTERS, LOWPOS, SUPPORT_PARAMS, SUPPORT_TIERS
+from core.params import FILTERS, LOWPOS, SUPPORT_PARAMS, SUPPORT_TIERS, SIGNAL_START
 
 # 用于展示的事后结果列
 OUT_COLS = ["lu_next15", "lu_next30", "fwd_max_ret"]
+
+# ---- 每个策略实际需要的候选池列(读的时候只取这些, 省内存) ----
+# 说明: candstore 会与文件里的真实 schema 取交集, 多写的列无害, 缺列会自动忽略
+_COLS_2BUY = [
+    "code", "name", "fri_date", "thu_pct", "thu_zhaban", "thu_turn", "fri_turn",
+    "two_day_drop", "fri_high_pct", "days_since_lu", "float_cap", "price", "gap_pct",
+    "lu_cnt_20", "max_streak_20",
+    "lu_next5", "lu_next10", "lu_next15", "lu_next30", "fwd_max_ret",
+]
+_COLS_SIDEWAYS = [
+    "code", "name", "date", "close", "price", "w", "rng_pct", "consec_red",
+    "lu_cnt_10", "lu_cnt_20", "max_streak_20", "float_cap", "turn_ma20",
+    "break20", "amt_now", "days_since_streak3", "turn", "gap_pct",
+    "lu_next5", "lu_next10", "lu_next15", "lu_next30", "fwd_max_ret",
+]
+_COLS_SUPPORT = [
+    "code", "name", "date", "close", "price", "float_cap", "pos120", "gain15", "dd15",
+    "lhb_cnt_10", "lu60", "amt_5_60", "days_since_lhb", "sec_lu_5d", "con_lu_sum",
+    "rng20", "turn_ma20", "lu_prev5", "days_since", "pct", "amt_now", "hold_lu",
+    "gap_pct", "lu_next5", "lu_next10", "lu_next15", "lu_next20", "lu_next30",
+    "fwd_max_ret", "industry", "boards",
+]
+
+
+def _read_cand(kind, want):
+    """按需读候选池: 只取 want 里真实存在的列, 且跳过 2020 年以前(留 60 天余量)"""
+    have = set(candstore.columns(kind))
+    cols = [c for c in want if c in have] if have else None
+    start = pd.Timestamp(SIGNAL_START) - pd.Timedelta(days=60)
+    return candstore.read(kind, columns=cols, start=start)
+
 
 
 # 规模过滤 FILTERS 由 core.params 提供
@@ -44,7 +76,7 @@ def _pick(df, mask, date_col, strat, subtype):
 
 
 def build_2buy():
-    df = pd.read_parquet(CAND_2BUY)
+    df = _read_cand("2buy", _COLS_2BUY)
     df["fri_date"] = pd.to_datetime(df["fri_date"])
     base = (
         (df["thu_turn"] > 15) & (df["fri_turn"] > 15)
@@ -75,9 +107,7 @@ def build_2buy():
 
 def build_support():
     """涨停支撑法: 1~2个涨停 → 放量小实体K线(收在±3%内) → 支撑住不破涨停日收盘"""
-    import os
-    path = CAND_SUPPORT
-    df = pd.read_parquet(path)
+    df = _read_cand("support", _COLS_SUPPORT)
     df["date"] = pd.to_datetime(df["date"])
     p = SUPPORT_PARAMS
     m = (
@@ -124,7 +154,7 @@ def build_support():
 
 
 def build_sideways():
-    df = pd.read_parquet(CAND_SIDEWAYS)
+    df = _read_cand("sideways", _COLS_SIDEWAYS)
 
     df["date"] = pd.to_datetime(df["date"])
     if "price" not in df.columns and "close" in df.columns:

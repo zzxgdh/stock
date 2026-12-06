@@ -272,13 +272,30 @@ def stage_resonance():
 
 
 # ---------------- 阶段 5: 候选池 (增量) ----------------
-def _scan_one(path):
-    """模块级函数 (multiprocessing 需要可 pickle)"""
+def _scan_one(path, floor_iso="1990-01-01"):
+    """扫描一只股票, 返回三个候选池的 DataFrame(已在子进程内按 floor 过滤)
+
+    关键: 过滤放在子进程里做, 只把「需要的那几十天」回传给父进程。
+    之前是回传全历史行(每只约 400 行 × 57 列的 tuple), 父进程转换速度跟不上,
+    数据堆在进程间管道里, 峰值内存随股票数线性暴涨(5584 只时 3GB+)。
+    """
     try:
+        import pandas as pd
+
         from core import candidates as bc
         from core import support as bs
     except Exception:
         return None, None, None
+
+    def _prep(rows, cols, dcol):
+        if not rows:
+            return None
+        df = pd.DataFrame(rows, columns=cols)
+        if dcol in df.columns:
+            df[dcol] = pd.to_datetime(df[dcol])
+            df = df[df[dcol] >= pd.Timestamp(floor_iso)]
+        return df if len(df) else None
+
     try:
         r2, rs = bc.scan_stock(path)
         su = None
@@ -286,23 +303,43 @@ def _scan_one(path):
             su = bs.scan(path)
         except Exception:
             su = None
-        return r2, rs, su
+        return (_prep(r2, bc.COL2, "fri_date"), _prep(rs, bc.COLS, "date"),
+                _prep(su, bs.COLS, "date"))
     except Exception:
         return None, None, None
 
 
 def stage_candidates(lookback=DEFAULT_LOOKBACK, workers=16, full=False, limit=0):
+    """构建候选池 —— 分批落盘 + 按年份分片, 峰值内存与股票数无关
+
+    旧实现把全市场候选行(约 220 万行 × 57 列)全堆在内存 list 里, 峰值 4~9GB,
+    1.8G 的服务器会直接被 OOM。现在:
+      1) 扫描结果每满 CAND_CHUNK 行就按年份写临时分片(默认 15 万行, 约 70MB)
+      2) 扫完后逐年份合并旧分片 + 新分片, 原子写 data/candidates/<kind>/<年>.parquet
+      3) 增量时只重写「当年」那一片, 2000 年前的历史片完全不碰
+    """
     from multiprocessing import Pool
     from core import candidates as bc
     from core import support as bs
+    from core import candstore
     from core.context import add_context
+
+    CHUNK = int(os.environ.get("CAND_CHUNK", "150000"))
+    KINDS = ("2buy", "sideways", "support")
+
+    # 0) 旧单文件 → 按年份分片(只做一次, 原文件保留)
+    for kind in KINDS:
+        if not candstore.has_parts(kind) and os.path.exists(candstore.legacy_path(kind)):
+            n = candstore.migrate(kind)
+            _log(f"[candidates] {kind}: 旧单文件迁移为按年分片 {n:,} 行")
 
     files = sorted(glob.glob(os.path.join(P.ENRICHED_DIR, "*.parquet")))
     if not files:
         raise RuntimeError("[candidates] data/enriched 为空, 请先成功跑完 raw + enrich")
     if limit:
         files = files[:limit]
-    _log(f"[candidates] {'全量' if full else f'最近约 {lookback} 个交易日'} / 股票 {len(files)} 只")
+    _log(f"[candidates] {'全量' if full else f'最近约 {lookback} 个交易日'} / 股票 {len(files)} 只"
+         f" / 每 {CHUNK:,} 行落一次盘")
 
     last_dates = []
     for f in files[::40][:80]:
@@ -317,62 +354,90 @@ def stage_candidates(lookback=DEFAULT_LOOKBACK, workers=16, full=False, limit=0)
         (last_day - pd.Timedelta(days=int(lookback * 1.6))).normalize()
     _log(f"[candidates] 最新交易日 {last_day.date()} → 起点 {floor.date()}")
 
-    rows2, rows_s, rows_u = [], [], []
+    buf = {k: [] for k in KINDS}          # kind -> [DataFrame]
+    tmp = {k: {} for k in KINDS}          # kind -> {year: [路径]}
+    added = {k: 0 for k in KINDS}         # 本次新增行数
+    buf_n = 0
+
+    def flush():
+        nonlocal buf_n
+        for kind in KINDS:
+            if not buf[kind]:
+                continue
+            df = pd.concat(buf[kind], ignore_index=True)
+            buf[kind] = []
+            if not len(df):
+                continue
+            dcol = candstore.date_col(kind)
+            df[dcol] = pd.to_datetime(df[dcol])
+            df = df[df[dcol] >= floor]
+            if not len(df):
+                continue
+            added[kind] += len(df)
+            for y, g in df.groupby(df[dcol].dt.year, sort=True):
+                p = candstore.write_tmp(kind, g, tag=str(int(y)))
+                tmp[kind].setdefault(int(y), []).append(p)
+        buf_n = 0
+
     done = 0
+    from functools import partial
+    scan = partial(_scan_one, floor_iso=str(floor.date()))
     with Pool(min(workers, os.cpu_count())) as pool:
-        for r2, rs, su in pool.imap_unordered(_scan_one, files, chunksize=20):
+        for r2, rs, su in pool.imap_unordered(scan, files, chunksize=10):
             done += 1
-            if r2:
-                rows2.extend(r2)
-            if rs:
-                rows_s.extend(rs)
-            if su:
-                rows_u.extend(su)
+            if r2 is not None:
+                buf["2buy"].append(r2)
+                buf_n += len(r2)
+            if rs is not None:
+                buf["sideways"].append(rs)
+                buf_n += len(rs)
+            if su is not None:
+                buf["support"].append(su)
+                buf_n += len(su)
+            if buf_n >= CHUNK:
+                flush()
             if done % 500 == 0:
                 _write_status(progress=round(done / len(files) * 100, 1))
                 _log(f"[candidates] 扫描 {done}/{len(files)}")
+    flush()
 
-    def merge(cand_path, new, date_col):
-        if new is None or len(new) == 0:
-            return 0
-        new = new.copy()
-        new[date_col] = pd.to_datetime(new[date_col])
-        new = new[new[date_col] >= floor]
-        if len(new) == 0:
-            return 0
-        if os.path.exists(cand_path) and not full:
-            old = pd.read_parquet(cand_path)
-            old[date_col] = pd.to_datetime(old[date_col])
-            old = old[old[date_col] < floor]
-            for c in new.columns:
-                if c not in old.columns:
-                    old[c] = None
-            for c in old.columns:
-                if c not in new.columns:
-                    new[c] = None
-            merged = pd.concat([old, new[old.columns]], ignore_index=True)
-        else:
-            merged = new
-        merged = merged.sort_values([date_col, "code"]).reset_index(drop=True)
-        os.makedirs(os.path.dirname(cand_path), exist_ok=True)
-        merged.to_parquet(cand_path, index=False)
-        return len(new)
+    # ---- 逐年份合并写盘 ----
+    for kind in KINDS:
+        dcol = candstore.date_col(kind)
+        for y in sorted(tmp[kind]):
+            dfs = [pd.read_parquet(p) for p in tmp[kind][y]]
+            new = pd.concat(dfs, ignore_index=True) if len(dfs) > 1 else dfs[0]
+            new[dcol] = pd.to_datetime(new[dcol])
+            old_path = candstore.part_path(kind, y)
+            if not full and os.path.exists(old_path):
+                old = pd.read_parquet(old_path)
+                old[dcol] = pd.to_datetime(old[dcol])
+                old = old[old[dcol] < floor]
+                if len(old):
+                    for c in new.columns:
+                        if c not in old.columns:
+                            old[c] = None
+                    for c in old.columns:
+                        if c not in new.columns:
+                            new[c] = None
+                    new = pd.concat([old, new[old.columns]], ignore_index=True)
+            new = new.sort_values([dcol, "code"]).reset_index(drop=True)
+            if kind == "support" and len(new):
+                # 上下文特征整年重算一次(比逐块算更准, 且保证历史行也带全列)
+                drop = [c for c in new.columns
+                        if c.startswith(("sec_", "con_", "lhb_")) or c == "industry"]
+                new = new.drop(columns=drop, errors="ignore")
+                try:
+                    new = add_context(new, dcol)
+                except Exception as ex:
+                    _log(f"[candidates] 上下文特征失败(可忽略): {ex}")
+            candstore.write_part(kind, y, new)
+        candstore.clear_tmp(kind)
 
-    n2 = merge(P.CAND_2BUY, pd.DataFrame(rows2, columns=bc.COL2) if rows2 else None, "fri_date")
-    ns = merge(P.CAND_SIDEWAYS, pd.DataFrame(rows_s, columns=bc.COLS) if rows_s else None, "date")
-    nu = 0
-    if rows_u:
-        newu = pd.DataFrame(rows_u, columns=bs.COLS)
-        newu["date"] = pd.to_datetime(newu["date"])
-        newu = newu[newu["date"] >= floor]
-        if len(newu):
-            try:
-                newu = add_context(newu, "date")
-            except Exception as ex:
-                _log(f"[candidates] 上下文特征失败(可忽略): {ex}")
-            nu = merge(P.CAND_SUPPORT, newu, "date")
-    _log(f"[candidates] 完成: 2buy +{n2} / 横盘 +{ns} / 支撑 +{nu} (>= {floor.date()})")
-    return {"2buy": n2, "sideways": ns, "support": nu}
+    _log(f"[candidates] 完成: 2buy +{added['2buy']} / 横盘 +{added['sideways']} / "
+         f"支撑 +{added['support']} (>= {floor.date()})")
+    return {k: added[k] for k in KINDS}
+
 
 
 # ---------------- 阶段 6: 信号表 ----------------
