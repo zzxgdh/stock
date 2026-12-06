@@ -153,13 +153,13 @@ def build(batch=DEFAULT_BATCH):
         g.loc[g["n_pct"] == 0, "sec_pct"] = float("nan")
         g = (g.drop(columns=["sum_pct", "n_pct"])
              .sort_values(["industry", "date"], ignore_index=True))
-        g = g[["date", "industry", "sec_lu", "sec_tu", "sec_max_streak", "sec_pct",
-               "sec_n", "sec_lu_5d", "sec_lu_ratio", "sec_tu_5d"]]
         g["sec_lu_5d"] = (g.groupby("industry")["sec_lu"]
                           .rolling(5, min_periods=1).sum().reset_index(level=0, drop=True))
         g["sec_lu_ratio"] = g["sec_lu"] / g["sec_n"].clip(lower=1)
         g["sec_tu_5d"] = (g.groupby("industry")["sec_tu"]
                           .rolling(5, min_periods=1).sum().reset_index(level=0, drop=True))
+        g = g[["date", "industry", "sec_lu", "sec_tu", "sec_max_streak", "sec_pct",
+               "sec_n", "sec_lu_5d", "sec_lu_ratio", "sec_tu_5d"]]
         g.to_parquet(SECTOR_DAILY, index=False)
         print(f"  行业共振: {len(g):,} 行 / {g['industry'].nunique()} 个行业 -> sector_daily.parquet")
 
