@@ -175,6 +175,61 @@ def _spot_ready():
     return (now.hour, now.minute) >= (15, 5)
 
 
+def _prev_weekday(d):
+    """上一个工作日(不含 d 当天)"""
+    d = d - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def _cut_tail(path):
+    """删掉文件的最后一行(用于清理「盘中写入的不完整当日K线」), 返回是否成功"""
+    try:
+        with open(path, "r+b") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            if size <= 0:
+                return False
+            start = max(0, size - 8192)
+            fh.seek(start)
+            tail = fh.read()
+            body = tail.rstrip(b"\n")
+            idx = body.rfind(b"\n")
+            if idx < 0:                       # 整个文件只有一行(表头) → 不动
+                return False
+            fh.seek(start + idx + 1)
+            fh.truncate()
+        return True
+    except Exception:
+        return False
+
+
+def _last_line(path):
+    """读文件最后一行(用于判断是否需要重写)"""
+    try:
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, size - 4096))
+            tail = fh.read().decode("utf-8", "ignore")
+        lines = [x for x in tail.rstrip().split("\n") if x]
+        return lines[-1] if lines else ""
+    except Exception:
+        return ""
+
+
+def _replace_tail(path, line):
+    """用 line 替换文件的最后一行(用于修正「盘中写进去的不完整 K 线」)"""
+    if _cut_tail(path):
+        try:
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+            return True
+        except Exception:
+            return False
+    return False
+
+
+
 def stage_raw(workers=8, limit=0, sleep=None, rounds=3):
     """补原始日线: 批量实时通道(秒级) + 逐只兜底通道(带多轮重试)
 
@@ -193,34 +248,60 @@ def stage_raw(workers=8, limit=0, sleep=None, rounds=3):
     files = sorted(glob.glob(os.path.join(P.RAW_DIR, "*.csv")))
     if limit:
         files = files[:limit]
-    today = datetime.now().strftime("%Y-%m-%d")
-    target = _last_weekday().strftime("%Y-%m-%d")
-    if target != today:
-        _log(f"[raw] 今天 {today} 非交易日 → 增量目标用 {target}（不会空打全市场）")
+    now = datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    last_td = _last_weekday()                       # 最近工作日(含今天)
+    closed = _spot_ready()                          # 是否已收盘(15:05 之后)
+    if closed:
+        target = last_td.strftime("%Y-%m-%d")
+    else:
+        # 没收盘 → 只更新到「上一个交易日」, 不写今天的不完整K线
+        target = _prev_weekday(last_td).strftime("%Y-%m-%d")
+        if last_td.strftime("%Y-%m-%d") == today:
+            _log(f"[raw] 尚未收盘({now:%H:%M}) → 只更新到 {target}, 不写入今天的不完整K线")
 
-    todo, need_full, need_inc = [], [], []
+    need_full, need_inc, need_fix, need_trim = [], [], [], []
     for f in files:
         code = os.path.basename(f).split("_")[0]
         ld = _last_date(f)
-        if ld and ld >= target:
-            continue
-        todo.append(f)
         if ld is None:
-            need_full.append((f, code))
+            need_full.append((f, code))             # 空文件 → 拉全历史
+        elif ld < target:
+            need_inc.append((f, code, ld))          # 缺当日(或更多) → 追加
+        elif ld == target:
+            need_fix.append((f, code))              # 已有当日 → 收盘后用最终值覆盖核对
         else:
-            need_inc.append((f, code, ld))
-    _log(f"[raw] 原始日线 {len(files)} 只 → 需更新 {len(todo)} 只"
-         f"（历史缺口 {len(need_full)} / 只缺当日 {len(need_inc)}）, 目标 {target}")
+            need_trim.append((f, code, ld))         # 有晚于目标日的行(盘中写脏了) → 先删
+    _log(f"[raw] 原始日线 {len(files)} 只 | 目标 {target} | 空文件 {len(need_full)} / "
+         f"缺当日 {len(need_inc)} / 待校正 {len(need_fix)} / 需清理脏行 {len(need_trim)}")
 
     t0 = time.time()
-    updated = 0
+    updated = fixed = trimmed = 0
+
+    # ============ 通道 0: 清理「盘中写入的不完整K线」============
+    if need_trim:
+        ok = 0
+        sample = need_trim[0][2]
+        for f, c, ld in need_trim:
+            if _cut_tail(f):
+                ok += 1
+                ld2 = _last_date(f)          # 删完重新判断该文件还缺不缺
+                if ld2 is None:
+                    need_full.append((f, c))
+                elif ld2 < target:
+                    need_inc.append((f, c, ld2))
+                elif ld2 == target:
+                    need_fix.append((f, c))
+        trimmed = ok
+        _log(f"[raw] 清理盘中脏行: {ok} 只（原本末行 {sample} > 目标 {target}）")
 
     # ============ 通道 1: 批量实时(秒级) ============
-    if need_inc and _spot_ready():
+    if closed and (need_inc or need_fix):
         from core.fetchers.batch_spot import fetch_spot
         try:
             _write_status(progress=2, message="批量抓取当日行情…")
-            bars = fetch_spot([c for _, c, _ in need_inc])
+            codes = [c for _, c, _ in need_inc] + [c for _, c in need_fix]
+            bars = fetch_spot(codes)
             got, rest = 0, []
             for f, c, ld in need_inc:
                 b = bars.get(c)
@@ -231,15 +312,27 @@ def stage_raw(workers=8, limit=0, sleep=None, rounds=3):
                 else:
                     rest.append((f, c, ld))
             updated += got
-            _log(f"[raw] 批量通道: {got} 只已补 ({time.time() - t0:.1f}s), "
-                 f"剩 {len(rest)} 只转逐只通道")
+            # 已有当日的: 用收盘最终值覆盖最后一行(修正盘中写入的不完整K线)
+            fix_ok, fix_same = 0, 0
+            for f, c in need_fix:
+                b = bars.get(c)
+                if b and b["date"] == target:
+                    line = _csv_line(c, b, _ncols(f))
+                    if _last_line(f) == line.rstrip("\n"):
+                        fix_same += 1                 # 已经是收盘最终值 → 不动文件
+                    elif _replace_tail(f, line):
+                        fix_ok += 1
+            fixed = fix_ok
+            _log(f"[raw] 批量通道: 追加 {got} 只 / 校正 {fix_ok} 只"
+                 f"(无需改动 {fix_same}) ({time.time() - t0:.1f}s), 剩 {len(rest)} 只转逐只")
             need_inc = rest
+            need_fix = []
         except Exception as ex:
-            _log(f"[raw] 批量通道异常, 全部转逐只: {ex}")
-    elif need_inc:
-        _log("[raw] 未到收盘后(或非交易日), 跳过批量通道 → 逐只补")
+            _log(f"[raw] 批量通道异常, 转逐只通道: {ex}")
+    elif need_inc or need_fix:
+        _log("[raw] 未到收盘后, 跳过批量通道 → 逐只补（且只补到目标日）")
 
-    todo2 = need_full + [(f, c) for f, c, _ in need_inc]
+    todo2 = need_full + [(f, c) for f, c, _ in need_inc] + [(f, c) for f, c in need_fix]
     failed_codes = []
     for rnd in range(1, rounds + 1):
         if not todo2:
@@ -257,19 +350,31 @@ def stage_raw(workers=8, limit=0, sleep=None, rounds=3):
             path, code = item
             try:
                 ld = _last_date(path)
-                if ld and ld >= target:
-                    return "skipped"
+                if ld and ld > target:          # 有晚于目标日的脏行(盘中写的) → 先删
+                    _cut_tail(path)
+                    ld = _last_date(path)
+                fix_mode = bool(ld and ld >= target)     # 已含目标日 → 覆盖末行
                 start = (datetime.strptime(ld, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d") \
                     if ld else "2001-01-01"
+                if fix_mode:
+                    start = target
                 if sleep:
                     time.sleep(sleep)
                 bars = StockDataFetcher().fetch(convert_code(code), start, target)
                 if not bars:
                     errs["空数据(限流/无数据)"] = errs.get("空数据(限流/无数据)", 0) + 1
                     return "failed"
+                # 关键: 不写入晚于目标日的行(盘中不完整的当日K线)
+                bars = [b for b in bars if b["date"] <= target]
+                if not bars:
+                    errs["只在目标日之后有数据"] = errs.get("只在目标日之后有数据", 0) + 1
+                    return "failed"
                 df = to_target_format(bars)
                 if _ncols(path) == 9:
                     df = df.iloc[:, :-1]
+                if fix_mode:
+                    s = df.tail(1).to_csv(index=False, header=False)
+                    return "updated" if _replace_tail(path, s) else "failed"
                 df.to_csv(path, mode="a", index=False, header=False, encoding="utf-8-sig")
                 return "updated"
             except Exception as ex:
@@ -305,7 +410,8 @@ def stage_raw(workers=8, limit=0, sleep=None, rounds=3):
 
     if failed_codes:
         _save_failed("raw", failed_codes)
-    _log(f"[raw] 完成: 更新 {updated} / 失败 {len(failed_codes)} | 耗时 {time.time() - t0:.1f}s")
+    _log(f"[raw] 完成: 追加 {updated} / 校正 {fixed} / 清理 {trimmed} / "
+         f"失败 {len(failed_codes)} | 耗时 {time.time() - t0:.1f}s")
     if updated == 0 and failed_codes:
         raise RuntimeError(
             "[raw] 一只都没成功。请检查: ① 能否访问行情源(新浪/腾讯/东财) "
