@@ -123,9 +123,10 @@ def _last_date(path):
                      if x and not x.startswith("date,")]
             if not lines:
                 return None
-            last = lines[-1].split(",")[0].strip()
-            # 必须是 YYYY-MM-DD，否则视为脏数据
-            if len(last) == 10 and last[4] == "-" and last[7] == "-":
+            last_line = lines[-1].split(",")
+            last = last_line[0].strip()
+            # 必须是 YYYY-MM-DD 且字段数够(半截行会被判为脏 → 上层会删掉重写)
+            if len(last) == 10 and last[4] == "-" and last[7] == "-" and len(last_line) >= 8:
                 return last
             return None
     except Exception:
@@ -204,6 +205,36 @@ def _cut_tail(path):
         return False
 
 
+def _append_line(path, line):
+    """往文件追加一行(末尾若缺换行会先补, 避免和半截行粘在一起)"""
+    try:
+        need_nl = False
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            with open(path, "rb") as fh:          # 先只读探测最后一个字节
+                fh.seek(-1, os.SEEK_END)
+                need_nl = fh.read(1) != b"\n"
+        with open(path, "a", encoding="utf-8") as fh:
+            if need_nl:
+                fh.write("\n")
+            fh.write(line)
+        return True
+    except Exception:
+        return False
+
+
+def _has_rows(path):
+    """文件除表头外是否还有数据行"""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            f.readline()
+            for line in f:
+                if line.strip():
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 def _last_line(path):
     """读文件最后一行(用于判断是否需要重写)"""
     try:
@@ -260,18 +291,26 @@ def stage_raw(workers=8, limit=0, sleep=None, rounds=3):
         if last_td.strftime("%Y-%m-%d") == today:
             _log(f"[raw] 尚未收盘({now:%H:%M}) → 只更新到 {target}, 不写入今天的不完整K线")
 
-    need_full, need_inc, need_fix, need_trim = [], [], [], []
+    need_full, need_inc, need_fix, need_trim, repaired = [], [], [], [], 0
     for f in files:
         code = os.path.basename(f).split("_")[0]
         ld = _last_date(f)
+        if ld is None and _has_rows(f):
+            # 末行损坏(上次更新被 Ctrl-C 打断写了半截) → 删掉半截行再判断,
+            # 否则会被当成"空文件"全量重拉, 造成历史重复
+            if _cut_tail(f):
+                repaired += 1
+                ld = _last_date(f)
         if ld is None:
-            need_full.append((f, code))             # 空文件 → 拉全历史
+            need_full.append((f, code))             # 真空文件 → 拉全历史
         elif ld < target:
             need_inc.append((f, code, ld))          # 缺当日(或更多) → 追加
         elif ld == target:
             need_fix.append((f, code))              # 已有当日 → 收盘后用最终值覆盖核对
         else:
             need_trim.append((f, code, ld))         # 有晚于目标日的行(盘中写脏了) → 先删
+    if repaired:
+        _log(f"[raw] 修复 {repaired} 个「末行写坏」的文件（上次更新被中断）")
     _log(f"[raw] 原始日线 {len(files)} 只 | 目标 {target} | 空文件 {len(need_full)} / "
          f"缺当日 {len(need_inc)} / 待校正 {len(need_fix)} / 需清理脏行 {len(need_trim)}")
 
@@ -306,8 +345,7 @@ def stage_raw(workers=8, limit=0, sleep=None, rounds=3):
             for f, c, ld in need_inc:
                 b = bars.get(c)
                 if b and b["date"] == target:
-                    with open(f, "a", encoding="utf-8-sig") as fh:
-                        fh.write(_csv_line(c, b, _ncols(f)))
+                    _append_line(f, _csv_line(c, b, _ncols(f)))
                     got += 1
                 else:
                     rest.append((f, c, ld))
@@ -375,7 +413,8 @@ def stage_raw(workers=8, limit=0, sleep=None, rounds=3):
                 if fix_mode:
                     s = df.tail(1).to_csv(index=False, header=False)
                     return "updated" if _replace_tail(path, s) else "failed"
-                df.to_csv(path, mode="a", index=False, header=False, encoding="utf-8-sig")
+                s = df.to_csv(index=False, header=False)
+                _append_line(path, s)
                 return "updated"
             except Exception as ex:
                 k = f"{type(ex).__name__}: {str(ex)[:50]}"
