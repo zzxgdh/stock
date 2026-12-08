@@ -197,3 +197,35 @@ python3 scripts/update.py                        # raw+enrich+candidates+signals
 ```
 
 
+
+## 10. 每日日志 & raw 提速（2026-12）
+
+**每日日志**：每次更新写到 `data/logs/update_YYYYMMDD.log`（同时打印终端），保留最近 60 天；
+失败清单单独存 `data/logs/raw_failed_YYYYMMDD.txt`。
+
+```bash
+ls data/logs/
+tail -50 data/logs/update_$(date +%Y%m%d).log      # 今天
+grep -E '完成|失败' data/logs/update_2026*.log     # 最近几天结果
+```
+
+**raw 提速（关键）**：新增批量实时通道 `core/fetchers/batch_spot.py`
+- 逐只请求：5584 次 → 20 分钟，而且必被新浪/东财限流（日志里一片「所有数据源均失败」）
+- 批量请求：一次 300 只 → **5581 只只需 5 秒**（实测 0.9 ms/只）
+- 只在**收盘后 15:05 之后**启用（避免把盘中未完成的 bar 写进历史）
+- 空文件（要拉全历史）和批量漏掉的，自动回落逐只通道，并**重试 3 轮**（间隔递增）
+
+**enrich 提速**：线程数由写死 8 改为 `min(32, CPU核数×4)`（I/O 密集）。
+
+典型日更耗时（5584 只）：
+
+| 阶段 | 旧 | 新 |
+|---|---|---|
+| raw | 15~25 分钟（且常失败） | **3~8 秒** |
+| enrich | 15~25 分钟 | 8~15 分钟 |
+| resonance | 4~8 分钟 | 4~8 分钟 |
+| candidates | 2~4 分钟 | 2~4 分钟 |
+| signals / xlsx | 2~3 分钟 | 2~3 分钟 |
+| **合计** | **40~65 分钟** | **20~35 分钟** |
+
+> 想更快: 日常可以只跑 `--stages raw,enrich,signals`（跳过 candidates/resonance/xlsx），约 10~20 分钟。

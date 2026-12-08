@@ -70,10 +70,43 @@ def read_status():
 def _log(msg):
     line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
     print(line, flush=True)
+    # 每天一个日志文件: data/logs/update_YYYYMMDD.log
+    try:
+        os.makedirs(P.LOG_DIR, exist_ok=True)
+        with open(_log_path(), "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    except Exception:
+        pass
     st = read_status()
     logs = st.get("log", [])
     logs.append(line)
     _write_status(log=logs[-500:], message=msg)
+
+
+def _log_path():
+    return os.path.join(P.LOG_DIR, f"update_{datetime.now().strftime('%Y%m%d')}.log")
+
+
+def _clean_old_logs(keep_days=60):
+    """只保留最近 N 天的 update_*.log"""
+    try:
+        files = sorted(glob.glob(os.path.join(P.LOG_DIR, "update_*.log")))
+        for f in files[:-keep_days]:
+            os.remove(f)
+    except Exception:
+        pass
+
+
+def _save_failed(name, codes):
+    """把失败清单写到 data/logs/<name>_failed_YYYYMMDD.txt 便于事后补"""
+    try:
+        os.makedirs(P.LOG_DIR, exist_ok=True)
+        p = os.path.join(P.LOG_DIR, f"{name}_failed_{datetime.now().strftime('%Y%m%d')}.txt")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("\n".join(sorted(codes)))
+        _log(f"[{name}] 失败清单已存: {p} ({len(codes)} 只)")
+    except Exception:
+        pass
 
 
 def _last_date(path):
@@ -122,7 +155,34 @@ def _last_weekday(d=None):
     return d
 
 
-def stage_raw(workers=8, limit=0, sleep=None):
+def _csv_line(code, bar, ncols):
+    """拼一行目标格式 CSV (列序与 to_target_format 一致)"""
+    from core.board import market_prefix
+    vals = [bar["date"], f"{market_prefix(code)}.{code}",
+            f"{bar['open']:.2f}", f"{bar['high']:.2f}", f"{bar['low']:.2f}",
+            f"{bar['close']:.2f}", f"{bar['preclose']:.2f}",
+            int(bar["volume"]), f"{bar['amount']:.2f}"]
+    if ncols == 10:
+        vals.append("3")
+    return ",".join(str(v) for v in vals) + "\n"
+
+
+def _spot_ready():
+    """收盘后(15:05 起)才用批量实时通道, 避免把盘中未完成的 bar 写进历史"""
+    now = datetime.now()
+    if now.weekday() >= 5:
+        return False
+    return (now.hour, now.minute) >= (15, 5)
+
+
+def stage_raw(workers=8, limit=0, sleep=None, rounds=3):
+    """补原始日线: 批量实时通道(秒级) + 逐只兜底通道(带多轮重试)
+
+    通道1 批量: 收盘后一次请求取 300 只当日 bar → 5584 只只需 19 个请求(3~5 秒)
+               只能补「今天这一根」, 所以只处理已有历史(末行 < 目标日)的文件
+    通道2 逐只: 批量没拿到的 + 空文件(要拉全历史) 才走这里, 失败自动重试 rounds 轮
+    失败清单写 data/logs/raw_failed_YYYYMMDD.txt
+    """
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from core.fetchers.multi_fetcher import StockDataFetcher
     from core.fetchers.stock_converter import to_target_format, convert_code
@@ -137,62 +197,118 @@ def stage_raw(workers=8, limit=0, sleep=None):
     target = _last_weekday().strftime("%Y-%m-%d")
     if target != today:
         _log(f"[raw] 今天 {today} 非交易日 → 增量目标用 {target}（不会空打全市场）")
-    _log(f"[raw] 原始日线: {len(files)} 只, 目标日期 {target}"
-         + (f", 请求间隔 {sleep}s" if sleep else ", 无间隔"))
 
-    stats = {"updated": 0, "skipped": 0, "failed": 0}
-    done = 0
-    lock = threading.Lock()
-    errs = {}
+    todo, need_full, need_inc = [], [], []
+    for f in files:
+        code = os.path.basename(f).split("_")[0]
+        ld = _last_date(f)
+        if ld and ld >= target:
+            continue
+        todo.append(f)
+        if ld is None:
+            need_full.append((f, code))
+        else:
+            need_inc.append((f, code, ld))
+    _log(f"[raw] 原始日线 {len(files)} 只 → 需更新 {len(todo)} 只"
+         f"（历史缺口 {len(need_full)} / 只缺当日 {len(need_inc)}）, 目标 {target}")
 
-    def one(path):
-        nonlocal done
-        code = os.path.basename(path).split("_")[0]
+    t0 = time.time()
+    updated = 0
+
+    # ============ 通道 1: 批量实时(秒级) ============
+    if need_inc and _spot_ready():
+        from core.fetchers.batch_spot import fetch_spot
         try:
-            ld = _last_date(path)
-            if ld and ld >= target:
-                return "skipped"
-            start = (datetime.strptime(ld, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d") \
-                if ld else "2001-01-01"
-            if sleep:
-                time.sleep(sleep)
-            bars = StockDataFetcher().fetch(convert_code(code), start, target)
-            if not bars:
-                errs["空数据(数据源限流/代码无数据)"] = errs.get("空数据(数据源限流/代码无数据)", 0) + 1
-                return "failed"
-            df = to_target_format(bars)
-            if _ncols(path) == 9:
-                df = df.iloc[:, :-1]
-            df.to_csv(path, mode="a", index=False, header=False, encoding="utf-8-sig")
-            return "updated"
+            bars = fetch_spot([c for _, c, _ in need_inc])
+            got, rest = 0, []
+            for f, c, ld in need_inc:
+                b = bars.get(c)
+                if b and b["date"] == target:
+                    with open(f, "a", encoding="utf-8-sig") as fh:
+                        fh.write(_csv_line(c, b, _ncols(f)))
+                    got += 1
+                else:
+                    rest.append((f, c, ld))
+            updated += got
+            _log(f"[raw] 批量通道: {got} 只已补 ({time.time() - t0:.1f}s), "
+                 f"剩 {len(rest)} 只转逐只通道")
+            need_inc = rest
         except Exception as ex:
-            k = f"{type(ex).__name__}: {str(ex)[:60]}"
-            errs[k] = errs.get(k, 0) + 1
-            return "failed"
-        finally:
-            with lock:
-                done += 1
-                if done % 300 == 0:
-                    _write_status(progress=round(done / len(files) * 100, 1))
-                    _log(f"[raw] {done}/{len(files)}")
+            _log(f"[raw] 批量通道异常, 全部转逐只: {ex}")
+    elif need_inc:
+        _log("[raw] 未到收盘后(或非交易日), 跳过批量通道 → 逐只补")
 
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(one, f) for f in files]
-        for fu in as_completed(futs):
+    todo2 = need_full + [(f, c) for f, c, _ in need_inc]
+    failed_codes = []
+    for rnd in range(1, rounds + 1):
+        if not todo2:
+            break
+        if rnd > 1:
+            wait = 5 * (rnd - 1)
+            _log(f"[raw] 第 {rnd} 轮重试 {len(todo2)} 只（等 {wait}s 让限流缓解）")
+            time.sleep(wait)
+        errs, fails = {}, []
+        done = 0
+        lock = threading.Lock()
+
+        def one(item):
+            nonlocal done
+            path, code = item
             try:
-                stats[fu.result()] += 1
-            except Exception:
-                stats["failed"] += 1
-    if errs:
-        top = sorted(errs.items(), key=lambda x: -x[1])[:3]
-        _log("[raw] 失败原因 Top3: " + " | ".join(f"{k}×{v}" for k, v in top))
-    _log(f"[raw] 完成: 更新 {stats['updated']} / 已最新 {stats['skipped']} / 失败 {stats['failed']}")
-    if stats["updated"] + stats["skipped"] == 0:
+                ld = _last_date(path)
+                if ld and ld >= target:
+                    return "skipped"
+                start = (datetime.strptime(ld, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d") \
+                    if ld else "2001-01-01"
+                if sleep:
+                    time.sleep(sleep)
+                bars = StockDataFetcher().fetch(convert_code(code), start, target)
+                if not bars:
+                    errs["空数据(限流/无数据)"] = errs.get("空数据(限流/无数据)", 0) + 1
+                    return "failed"
+                df = to_target_format(bars)
+                if _ncols(path) == 9:
+                    df = df.iloc[:, :-1]
+                df.to_csv(path, mode="a", index=False, header=False, encoding="utf-8-sig")
+                return "updated"
+            except Exception as ex:
+                k = f"{type(ex).__name__}: {str(ex)[:50]}"
+                errs[k] = errs.get(k, 0) + 1
+                return "failed"
+            finally:
+                with lock:
+                    done += 1
+                    if done % 300 == 0:
+                        _log(f"[raw] 第{rnd}轮 {done}/{len(todo2)}")
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(one, it): it for it in todo2}
+            for fu in as_completed(futs):
+                try:
+                    r = fu.result()
+                except Exception:
+                    r = "failed"
+                if r == "updated":
+                    updated += 1
+                elif r == "failed":
+                    fails.append(futs[fu][1])
+        if errs:
+            top = sorted(errs.items(), key=lambda x: -x[1])[:3]
+            _log(f"[raw] 第{rnd}轮失败原因: " + " | ".join(f"{k}×{v}" for k, v in top))
+        _log(f"[raw] 第{rnd}轮: 成功 {len(todo2) - len(fails)} / 失败 {len(fails)}")
+        failed_codes = fails
+        want = set(fails)
+        todo2 = [it for it in todo2 if it[1] in want]
+
+    if failed_codes:
+        _save_failed("raw", failed_codes)
+    _log(f"[raw] 完成: 更新 {updated} / 失败 {len(failed_codes)} | 耗时 {time.time() - t0:.1f}s")
+    if updated == 0 and failed_codes:
         raise RuntimeError(
-            f"[raw] 一只都没成功({stats['failed']} 只失败)。请检查: "
-            f"① 能否访问行情源(新浪/腾讯/东财) ② data/raw/stock_list.txt 是否存在 "
-            f"③ 失败原因见上面的 Top3")
-    return stats
+            "[raw] 一只都没成功。请检查: ① 能否访问行情源(新浪/腾讯/东财) "
+            "② data/raw/stock_list.txt 是否存在 ③ 看上面的失败原因")
+    return {"updated": updated, "failed": len(failed_codes)}
+
 
 
 
@@ -215,7 +331,8 @@ def stage_enrich(force=False, limit=0):
         return {"ok": 0, "fail": 0}
     stats = {"ok": 0, "skip": 0, "fail": 0}
     done = 0
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    nw = max(4, min(32, (os.cpu_count() or 4) * 4))     # I/O 密集, 线程可以多开
+    with ThreadPoolExecutor(max_workers=nw) as ex:
         futs = {ex.submit(task_one, f, force): f for f in todo}
         for fu in as_completed(futs):
             done += 1
@@ -579,6 +696,8 @@ def run(stages=None, lookback=DEFAULT_LOOKBACK, workers=8, full=False, limit=0,
         _log("检测到上次更新未正常结束(进程已不存在/来自其他机器/超时), 自动重置状态后继续")
 
     P.ensure_dirs()
+    _clean_old_logs()
+    _log(f"===== 开始更新: {', '.join(stages)} =====")
     _write_status(state="running", pid=os.getpid(), host=HOST, progress=0,
                   started=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                   stages=stages, message="开始更新", error=None, result=None)
