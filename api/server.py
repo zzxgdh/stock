@@ -246,6 +246,12 @@ def api_update_status():
                       os.path.getmtime(P.XLSX_PATH)
                   ).strftime("%Y-%m-%d %H:%M:%S")
                   if os.path.exists(P.XLSX_PATH) else None}
+    # 已经跑了多久(秒) —— 方便判断"是不是卡住了"
+    try:
+        t0 = _dt.strptime(st.get("started", ""), "%Y-%m-%d %H:%M:%S")
+        st["elapsed"] = int((_dt.now() - t0).total_seconds())
+    except Exception:
+        st["elapsed"] = None
     return jsonify(st)
 
 

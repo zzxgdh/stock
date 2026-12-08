@@ -219,6 +219,7 @@ def stage_raw(workers=8, limit=0, sleep=None, rounds=3):
     if need_inc and _spot_ready():
         from core.fetchers.batch_spot import fetch_spot
         try:
+            _write_status(progress=2, message="批量抓取当日行情…")
             bars = fetch_spot([c for _, c, _ in need_inc])
             got, rest = 0, []
             for f, c, ld in need_inc:
@@ -278,8 +279,10 @@ def stage_raw(workers=8, limit=0, sleep=None, rounds=3):
             finally:
                 with lock:
                     done += 1
-                    if done % 300 == 0:
-                        _log(f"[raw] 第{rnd}轮 {done}/{len(todo2)}")
+                    if done % 100 == 0:
+                        pct = round(done / max(len(todo2), 1) * 100, 1)
+                        _write_status(progress=pct, message=f"逐只补 {done}/{len(todo2)}")
+                        _log(f"[raw] 第{rnd}轮 {done}/{len(todo2)} ({pct}%)")
 
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futs = {ex.submit(one, it): it for it in todo2}

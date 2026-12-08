@@ -200,7 +200,10 @@ function fmtUpdStatus(st) {
                       signals: "信号表", xlsx: "导出xlsx" };
   if (st.running || st.state === "running") {
     const s = st.stage ? (stageName[st.stage] || st.stage) : "准备中";
-    return [`更新中 · ${s} ${st.progress ? st.progress + "%" : ""}`, "run"];
+    const el = (st.elapsed === null || st.elapsed === undefined)
+      ? "" : ` · 已跑 ${Math.floor(st.elapsed / 60)}分${st.elapsed % 60}秒`;
+    const msg = st.message ? ` · ${st.message}` : "";
+    return [`更新中 · ${s} ${st.progress ? st.progress + "%" : ""}${msg}${el}`, "run"];
   }
   if (st.state === "error") return ["更新失败: " + (st.message || ""), "err"];
   if (st.state === "done")
